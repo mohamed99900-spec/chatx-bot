@@ -346,15 +346,6 @@ async function genImage(env, prompt, model) {
       return new Blob([bin], { type: 'image/jpeg' });
     } catch (e) {}
   }
-  // keyless fallback: Pollinations image API (no key, no quota)
-  try {
-    const u = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(prompt.slice(0, 500)) + '?width=1024&height=1024&nologo=true&model=flux';
-    const r = await fetch(u);
-    if (r.ok) {
-      const buf = await r.arrayBuffer();
-      if (buf.byteLength > 5000) return new Blob([buf], { type: 'image/jpeg' });
-    }
-  } catch (e) {}
   return null;
 }
 
@@ -495,7 +486,8 @@ export default {
       }
       if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('imgsave')) {
         const raw = url.searchParams.get('imgsave');
-        const en = await imagePromptEN(env, raw) || raw;
+        const en = await imagePromptEN(env, raw);
+        if (!en) return new Response('translate failed', { status: 503 });
         const blob = await genImage(env, en, url.searchParams.get('mm'));
         if (!blob) return new Response('gen failed', { status: 500 });
         return new Response(blob, { headers: { 'content-type': 'image/jpeg', 'x-prompt': encodeURIComponent(en).slice(0, 600) } });
@@ -722,7 +714,8 @@ async function handleUpdate(upd, env) {
     const pr = text.replace(/^\/(صورة|image)\s*/, '').trim();
     if (!pr) { await send(env, chatId, 'اكتب وصف الصورة بعد الأمر، مثال: /صورة قطة على كتاب', msg.message_id); return; }
     const en0 = await imagePromptEN(env, pr);
-    const blob0 = await genImage(env, en0 || pr);
+    if (!en0) { await send(env, chatId, 'مش قادر أجهّز الوصف دلوقتي (خدمة التوليد المجانية مشغولة). جرّب بعد شوية.', msg.message_id); return; }
+    const blob0 = await genImage(env, en0);
     if (blob0) await sendPhoto(env, chatId, blob0, '🎨 ' + pr.slice(0, 160) + '\n🖼 ' + String(en0 || pr).slice(0, 200) + '\n— Chat X (محمد فرج)', msg.message_id);
     else await send(env, chatId, 'مش قادر أولّد الصورة دلوقتي، جرّب تاني.', msg.message_id);
     return;
