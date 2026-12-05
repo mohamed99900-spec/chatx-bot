@@ -1,3 +1,36 @@
+function imagePrompt(t) {
+  let m = t.match(IMG_EN);
+  if (m) return (m[4] || '').replace(/^[\s:,-]+/, '').trim();
+  m = t.match(IMG_RE2);
+  if (m) return cleanDesc(m[2]);
+  m = t.match(IMG_RE);
+  if (m) {
+    const idx = t.indexOf(m[3]);
+    return cleanDesc(t.slice(idx + m[3].length));
+  }
+  if (/^(صورة|صوره|رسمة|رسمه)\b/i.test(t)) return cleanDesc(t.replace(/^(صورة|صوره|رسمة|رسمه)\s*/, ''));
+  return '';
+}
+
+function cleanDesc(d) {
+  let x = String(d || '')
+    .replace(/^[\s:,-]+/, '')
+    .replace(/^(عن|من|في|على|لـ|ل|ب|لي|لى|ليا)\s+/, '')
+    .replace(/^ل(?=[\u0600-\u06FF])/, '')
+    .replace(/^(واحد|واحدة)\s+/, '')
+    .trim();
+  return x;
+}
+
+const IMG_EN_SYS = 'You turn an image request into ONE detailed English image-generation prompt (max 60 words). Include subject, appearance, setting, style and lighting. Output ONLY the prompt, no quotes, no explanation, no Arabic.';
+
+async function imagePromptEN(env, desc) {
+  const t = await ask(env, IMG_EN_SYS, desc);
+  let x = String(t || '').trim().replace(/^["'`]+|["'`]+$/g, '').replace(/\s+/g, ' ');
+  if (x.length < 8 || /[\u0600-\u06FF]/.test(x)) return '';
+  return x.slice(0, 400);
+}
+
 // Chat X Telegram Bot — Cloudflare Worker (free, no paid API keys)
 // Env vars: BOT_TOKEN (from @BotFather), WEBHOOK_SECRET (any random string)
 
@@ -337,20 +370,6 @@ const IMG_RE = /(اعمل|أعمل|اصنع|إصنع|ارسم|أرسم|ولّد|
 const IMG_RE2 = /^(صورة|صوره|رسمة|رسمه)\s+(.+)/i;
 const IMG_EN = /^(draw|generate|create|make)\s+(an?\s+)?(image|picture|photo|logo)\b(.*)/i;
 
-function imagePrompt(t) {
-  let m = t.match(IMG_EN);
-  if (m) return (m[4] || '').replace(/^[\s:,-]+/, '').trim();
-  m = t.match(IMG_RE2);
-  if (m) return m[2].trim();
-  m = t.match(IMG_RE);
-  if (m) {
-    const idx = t.indexOf(m[3]);
-    let rest = t.slice(idx + m[3].length).replace(/^[\s:,-]+/, '').replace(/^(عن|من|لـ|ل|بتاع|ب|فوق|على)\s+/, '').trim();
-    return rest;
-  }
-  if (/^(صورة|صوره|رسمة|رسمه)\b/i.test(t)) return t.replace(/^(صورة|صوره|رسمة|رسمه)\s*/, '').trim();
-  return '';
-}
 
 let cachedMe = null;
 async function getMe(env) {
@@ -423,9 +442,11 @@ export default {
         return new Response(JSON.stringify({ ms: Date.now() - t0, actions: DRYLOG }), { headers: { 'content-type': 'application/json; charset=utf-8' } });
       }
       if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('imgsave')) {
-        const blob = await genImage(env, url.searchParams.get('imgsave'), url.searchParams.get('mm'));
+        const raw = url.searchParams.get('imgsave');
+        const en = await imagePromptEN(env, raw) || raw;
+        const blob = await genImage(env, en, url.searchParams.get('mm'));
         if (!blob) return new Response('gen failed', { status: 500 });
-        return new Response(blob, { headers: { 'content-type': 'image/jpeg' } });
+        return new Response(blob, { headers: { 'content-type': 'image/jpeg', 'x-prompt': encodeURIComponent(en).slice(0, 600) } });
       }
       if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('log')) {
         const out = [];
@@ -640,15 +661,27 @@ async function handleUpdate(upd, env) {
   if (text.indexOf('/صورة') === 0 || text.indexOf('/image') === 0) {
     const pr = text.replace(/^\/(صورة|image)\s*/, '').trim();
     if (!pr) { await send(env, chatId, 'اكتب وصف الصورة بعد الأمر، مثال: /صورة قطة على كتاب', msg.message_id); return; }
-    const blob = await genImage(env, pr);
-    if (blob) await sendPhoto(env, chatId, blob, '🎨 ' + pr + '\n— Chat X (محمد فرج)', msg.message_id);
+    const en0 = await imagePromptEN(env, pr);
+    const blob0 = await genImage(env, en0 || pr);
+    if (blob0) await sendPhoto(env, chatId, blob0, '🎨 ' + pr.slice(0, 160) + '\n🖼 ' + String(en0 || pr).slice(0, 200) + '\n— Chat X (محمد فرج)', msg.message_id);
     else await send(env, chatId, 'مش قادر أولّد الصورة دلوقتي، جرّب تاني.', msg.message_id);
     return;
   }
   const ip = imagePrompt(q);
-  if (ip && ip.length > 1) {
-    const blob = await genImage(env, ip);
-    if (blob) { await sendPhoto(env, chatId, blob, '🎨 ' + ip.slice(0, 200) + '\n— Chat X (محمد فرج)', msg.message_id); return; }
+  if (ip !== null && ip !== '' && ip.length >= 1) {
+    if (ip.replace(/\s+/g, ' ').trim().length < 4) {
+      await send(env, chatId, 'عايز أعرف الوصف أكتر قبل ما أولّد: الشكل إيه والجو؟ مثال: «اعمل صورة كلب صغير بني قاعد على العشب وقت الغروب».', msg.message_id);
+      return;
+    }
+    const en = await imagePromptEN(env, ip);
+    if (!en) { await send(env, chatId, 'مش فاهم الوصف كويس. اكتبه أوضح شوية، مثال: «اعمل صورة كلب صغير بني قاعد على العشب».', msg.message_id); return; }
+    const blob = await genImage(env, en);
+    if (blob) {
+      await sendPhoto(env, chatId, blob, '🎨 ' + ip.slice(0, 160) + '\n🖼 ' + en.slice(0, 200) + '\n— Chat X (محمد فرج)', msg.message_id);
+      return;
+    }
+    await send(env, chatId, 'توليد الصورة فشل، جرّب تاني أو وصف تاني.', msg.message_id);
+    return;
   }
   if (/(العاب|ألعاب|لعبة|العب|نلعب)/.test(q) && q.length < 60) {
     await send(env, chatId, '🎮 <b>لعبة الذاكرة</b> — افتح اللينك والعب على طول (شغالة على الموبايل):\n' + GAME_URL, msg.message_id);
