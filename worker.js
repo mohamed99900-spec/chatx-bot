@@ -128,6 +128,48 @@ function dedupe(list) {
   return out;
 }
 
+async function semanticscholar(q) {
+  const d = await j(`https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(q.slice(0, 180))}&limit=4&fields=title,abstract,year,url`, 7000);
+  const arr = (d && d.data) || [];
+  return arr.filter(x => x.abstract).map(x => ({ title: x.title || '', text: String(x.abstract).slice(0, 1800), url: x.url || 'https://www.semanticscholar.org', site: 'Semantic Scholar', q: 2 }));
+}
+async function arxiv(q) {
+  const x = await txt(`http://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(q.slice(0, 180))}&max_results=4`, 8000);
+  if (!x) return [];
+  return x.split('<entry>').slice(1).map(e => {
+    const t = (e.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '';
+    const sm = (e.match(/<summary>([\s\S]*?)<\/summary>/) || [])[1] || '';
+    const id = (e.match(/<id>([\s\S]*?)<\/id>/) || [])[1] || '';
+    return { title: strip(t).slice(0, 180), text: strip(sm).slice(0, 1800), url: id.trim(), site: 'arXiv', q: 2 };
+  }).filter(x => x.text.length > 60);
+}
+async function datacite(q) {
+  const d = await j(`https://api.datacite.org/dois?query=${encodeURIComponent(q.slice(0, 180))}&page[size]=4`, 7000);
+  const arr = (d && d.data) || [];
+  return arr.map(x => {
+    const a = x.attributes || {};
+    const desc = (a.descriptions || []).map(y => y.description).join(' ');
+    return { title: (a.titles && a.titles[0] && a.titles[0].title) || '', text: strip(desc).slice(0, 1500), url: a.url || ('https://doi.org/' + (a.doi || '')), site: 'DataCite', q: 1 };
+  }).filter(x => x.text.length > 40);
+}
+async function zenodo(q) {
+  const d = await j(`https://zenodo.org/api/records?q=${encodeURIComponent(q.slice(0, 180))}&size=4`, 8000);
+  const arr = (d && d.hits && d.hits.hits) || [];
+  return arr.map(x => {
+    const m = x.metadata || {};
+    return { title: m.title || '', text: strip(m.description || '').slice(0, 1500), url: (x.links && x.links.self_html) || ('https://zenodo.org/records/' + x.id), site: 'Zenodo', q: 1 };
+  }).filter(x => x.text.length > 40);
+}
+async function gutendex(q) {
+  const d = await j(`https://gutendex.com/books?search=${encodeURIComponent(q.slice(0, 120))}`, 7000);
+  const arr = (d && d.results) || [];
+  return arr.slice(0, 3).map(b => ({
+    title: (b.title || '') + (b.authors && b.authors[0] ? ' — ' + b.authors[0].name : ''),
+    text: 'كتاب متاح مجانًا من مشروع جوتنبرج: ' + (b.title || '') + '. الموضوعات: ' + ((b.subjects || []).slice(0, 4).join('، ')),
+    url: 'https://www.gutenberg.org/ebooks/' + b.id, site: 'Gutenberg', q: 0
+  }));
+}
+
 async function retrieve(q) {
   const ar = isAr(q); const kw = keywords(q) || q;
   const lang = ar ? 'ar' : 'en';
@@ -141,6 +183,11 @@ async function retrieve(q) {
     worldbank(q),
     govuk(kw),
     openlib(kw),
+    semanticscholar(ar ? q : kw),
+    arxiv(ar ? q : kw),
+    datacite(ar ? q : kw),
+    zenodo(ar ? q : kw),
+    gutendex(ar ? q : kw),
     websearch(q)
   ];
   const res = await Promise.allSettled(jobs);
@@ -223,7 +270,7 @@ function attribute(answer, srcs) {
 
 async function answerFor(q, env) {
   const srcs = await retrieve(q);
-  const sys = 'You are Chat X, a smart assistant developed by Mohamed Farag (محمد فرج). You CAN generate images (the user just writes a description), answer with open sources, send a mini game link, and manage Telegram groups. Never say you cannot make images. Reply in Egyptian Arabic when the user writes Arabic, otherwise in their language. Be direct and useful, no greeting unless asked. Never mention other models or companies. Never invent: if the sources do not contain the answer, say plainly that you could not find it and suggest how to narrow the question. Any number, statistic, date or price must be attributed next to it with its source name and year; if sources disagree, give the range and say who says what.'
+  const sys = 'You are Chat X, a smart assistant developed by Mohamed Farag (محمد فرج). You CAN generate images (the user just writes a description), answer with open sources, send a mini game link, and manage Telegram groups. Never say you cannot make images. If the question is in Arabic, the ENTIRE answer must be in Egyptian Arabic, with no English sentences. Otherwise reply in their language. Be direct and useful, no greeting unless asked. Never mention other models or companies. Never invent: if the sources do not contain the answer, say plainly that you could not find it and suggest how to narrow the question. Any number, statistic, date or price must be attributed next to it with its source name and year; if sources disagree, give the range and say who says what.'
     + (srcs.length ? '\n\nSOURCES (open licensed):\n' + srcs.map((x, i) => `[${i + 1}] ${x.title} (${x.site})\n${String(x.text).slice(0, 1500)}`).join('\n\n')
       : '\n\nNO SOURCES were found. Do not guess; say you could not find reliable information.');
   let a = await ask(env, sys, q);
@@ -566,7 +613,7 @@ async function handleUpdate(upd, env) {
     return;
   }
   if (text.indexOf('/مصادر') === 0 || text.indexOf('/sources') === 0 || /^مصادر\s*$/.test(text) || /^المصادر\s*$/.test(text)) {
-    await send(env, chatId, '<b>المصادر المفتوحة اللي بستخدمها:</b>\n• ويكيبيديا وويكيميديا\n• OpenAlex وCrossref (أبحاث)\n• PubMed وDOAJ\n• World Bank (أرقام رسمية)\n• GOV.UK\n• Open Library\n• بحث ويب\n\nكلها مجانية بدون مفاتيح مدفوعة.', msg.message_id);
+    await send(env, chatId, '<b>المصادر المفتوحة اللي بستخدمها:</b>\n• ويكيبيديا وويكيميديا\n• OpenAlex وCrossref (أبحاث)\n• PubMed وDOAJ\n• World Bank (أرقام رسمية)\n• GOV.UK\n• Open Library\n• Semantic Scholar وarXiv (أبحاث)\n• DataCite وZenodo (بيانات وأبحاث)\n• Gutenberg (كتب مجانية)\n• بحث ويب\n\nكلها مجانية بدون مفاتيح مدفوعة.', msg.message_id);
     return;
   }
   if (text.indexOf('/عن') === 0 || text.indexOf('/about') === 0 || /^عن التطبيق\s*$/.test(text) || /^عن البوت\s*$/.test(text)) {

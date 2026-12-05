@@ -1,0 +1,14 @@
+name = "chatx-bot"
+main = "worker.js"
+compatibility_date = "2025-09-01"
+
+[ai]
+binding = "AI"
+
+[[kv_namespaces]]
+binding = "LOG"
+id = "809b89be3e974a07ab6be33c717b5b6f"
+
+# Secrets (set with `wrangler secret put`, never commit them):
+#   BOT_TOKEN       — from @BotFather
+#   WEBHOOK_SECRET  — any random string; used for /?k= setup + /?s= webhook check
