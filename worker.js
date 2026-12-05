@@ -58,7 +58,9 @@ async function txt(url, ms = 9000, init) {
 const isAr = s => /[\u0600-\u06FF]/.test(s);
 const strip = s => String(s || '').replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 
+const COLLOQ = { 'ليه': 'لماذا', 'ليش': 'لماذا', 'ازاي': 'كيف', 'فين': 'أين', 'كام': 'كم', 'ايه': 'ما', 'زرقا': 'زرقاء', 'السما': 'السماء', 'عايز': 'أريد', 'عاوز': 'أريد', 'هات': 'أعطني', 'دلوقتي': 'الآن', 'النهاردة': 'اليوم', 'مش': 'ليس' };
 function keywords(q) {
+  q = String(q || '').split(/\s+/).map(w => COLLOQ[w] || w).join(' ');
   const stop = new Set(['في', 'من', 'على', 'عن', 'إلى', 'الى', 'هو', 'هي', 'ما', 'ماذا', 'ايه', 'إيه', 'كيف', 'ازاي', 'إزاي', 'ليه', 'لماذا', 'امتى', 'متى', 'فين', 'أين', 'اين', 'كم', 'كام', 'هل', 'the', 'a', 'an', 'of', 'is', 'are', 'was', 'were', 'what', 'who', 'when', 'where', 'why', 'how', 'which', 'and', 'or', 'to', 'in', 'on', 'for', 'about']);
   return q.replace(/[؟?.,!،]/g, ' ').split(/\s+/).filter(w => w.length > 1 && !stop.has(w.toLowerCase())).slice(0, 8).join(' ');
 }
@@ -167,7 +169,7 @@ async function semanticscholar(q) {
   return arr.filter(x => x.abstract).map(x => ({ title: x.title || '', text: String(x.abstract).slice(0, 1800), url: x.url || 'https://www.semanticscholar.org', site: 'Semantic Scholar', q: 2 }));
 }
 async function arxiv(q) {
-  const x = await txt(`http://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(q.slice(0, 180))}&max_results=4`, 8000);
+  const x = await txt(`http://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(q.slice(0, 180))}&max_results=4`, 5000);
   if (!x) return [];
   return x.split('<entry>').slice(1).map(e => {
     const t = (e.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '';
@@ -186,7 +188,7 @@ async function datacite(q) {
   }).filter(x => x.text.length > 40);
 }
 async function zenodo(q) {
-  const d = await j(`https://zenodo.org/api/records?q=${encodeURIComponent(q.slice(0, 180))}&size=4`, 8000);
+  const d = await j(`https://zenodo.org/api/records?q=${encodeURIComponent(q.slice(0, 180))}&size=4`, 5000);
   const arr = (d && d.hits && d.hits.hits) || [];
   return arr.map(x => {
     const m = x.metadata || {};
@@ -308,14 +310,36 @@ function attribute(answer, srcs) {
     else missing++;
   }
   let out = answer;
-  if (lines.length) out += '\n\n📌 <b>مصادر الأرقام:</b>\n' + lines.map(l => '• ' + l).join('\n');
+  if (lines.length) out += '\n\n📌 مصادر الأرقام:\n' + lines.map(l => '• ' + l).join('\n');
   else if (missing) out += '\n\n⚠️ الرقم مش موجود حرفيًا في المصادر، خده كتقدير.';
   return out;
 }
 
-async function answerFor(q, env) {
-  const srcs = await retrieve(q);
+async function histGet(env, chatId) {
+  if (!chatId) return [];
+  try { const v = await env.LOG.get('hist:' + chatId); return v ? JSON.parse(v) : []; } catch (e) { return []; }
+}
+async function histAdd(env, chatId, q, a) {
+  if (!chatId) return;
+  try {
+    const h = await histGet(env, chatId);
+    h.push({ q: String(q).slice(0, 300), a: String(a).slice(0, 500) });
+    while (h.length > 4) h.shift();
+    await env.LOG.put('hist:' + chatId, JSON.stringify(h), { expirationTtl: 604800 });
+  } catch (e) {}
+}
+
+async function answerFor(q, env, chatId) {
+  let srcs = await retrieve(q);
+  const hist = await histGet(env, chatId);
+  if (srcs.length < 5 && isAr(q)) {
+    const en = await ask(env, 'Translate this question into a short English search query of 3-8 words. Output only the query.', q);
+    const enq = String(en || '').replace(/[\n"']/g, ' ').trim().slice(0, 120);
+    if (enq && !isAr(enq)) { const more = await retrieve(enq); if (more.length > srcs.length) srcs = srcs.concat(more); }
+  }
+  const histTxt = hist.length ? '\n\nCONVERSATION SO FAR (use it: keep context, pronouns and preferences):\n' + hist.map(h => 'User: ' + h.q + '\nYou: ' + h.a).join('\n') : '';
   const sys = 'You are Chat X, a smart assistant developed by Mohamed Farag (محمد فرج). You CAN generate images (the user just writes a description), answer with open sources, send a mini game link, and manage Telegram groups. Never say you cannot make images. If the question is in Arabic, the ENTIRE answer must be in Egyptian Arabic, with no English sentences. Otherwise reply in their language. Be direct and useful, no greeting unless asked. Never mention other models or companies. Never invent: if the sources do not contain the answer, say plainly that you could not find it and suggest how to narrow the question. Any number, statistic, date or price must be attributed next to it with its source name and year; if sources disagree, give the range and say who says what.'
+    + ' Length rule: a simple factual question gets 1-3 sentences; a comparison, how-to or why question gets a structured answer with the key points. Never pad.' + histTxt
     + (srcs.length ? '\n\nSOURCES (open licensed):\n' + srcs.map((x, i) => `[${i + 1}] ${x.title} (${x.site})\n${String(x.text).slice(0, 1500)}`).join('\n\n')
       : '\n\nNO SOURCES were found. Do not guess; say you could not find reliable information.');
   let a = await ask(env, sys, q);
@@ -758,8 +782,9 @@ async function handleUpdate(upd, env) {
   }
 
   const t0 = Date.now();
-  const { text: ans } = await answerFor(q, env);
+  const { text: ans } = await answerFor(q, env, chatId);
   const ok = await send(env, chatId, esc(ans), msg.message_id);
+  await histAdd(env, chatId, q, ans);
   await logEvent(env, { at: new Date().toISOString(), chat_id: chatId, chat_type: msg.chat.type, text: q.slice(0, 120), ans_chars: (ans || '').length, ms: Date.now() - t0, sent: ok, attributed: (ans || '').indexOf('📌') >= 0 });
 }
 
@@ -803,8 +828,9 @@ async function handleCallback(cq, env) {
     }
     if (kind === 'ask') {
       const t0 = Date.now();
-      const { text: ans } = await answerFor(arg, env);
+      const { text: ans } = await answerFor(arg, env, chatId);
       await send(env, chatId, esc(ans), null);
+      await histAdd(env, chatId, arg, ans);
       await logEvent(env, { at: new Date().toISOString(), chat_id: chatId, chat_type: 'callback', text: arg.slice(0, 120), ans_chars: (ans || '').length, ms: Date.now() - t0, sent: true, attributed: (ans || '').indexOf('📌') >= 0 });
       return;
     }
