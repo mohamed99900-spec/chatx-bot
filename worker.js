@@ -35,6 +35,8 @@ async function imagePromptEN(env, desc) {
 // Env vars: BOT_TOKEN (from @BotFather), WEBHOOK_SECRET (any random string)
 
 const TELE = 'https://api.telegram.org/bot';
+const UA = { 'user-agent': 'ChatXBot/1.0 (+https://github.com/mohamed99900-spec/chatx-bot)' };
+
 
 async function j(url, ms = 7000, init) {
   const c = new AbortController();
@@ -67,19 +69,30 @@ function keywords(q) {
 
 // ---------- sources ----------
 async function wiki(lang, q, n = 5) {
-  const d = await j(`https://${lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q.slice(0, 200))}&gsrlimit=${n}&prop=extracts&explaintext=1&exintro=0&exlimit=max&format=json&origin=*`);
+  const d = await j(`https://${lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q.slice(0, 200))}&gsrlimit=${n}&prop=extracts&explaintext=1&exintro=0&exlimit=max&format=json&origin=*`, 8000, { headers: UA });
   const pages = (d && d.query && d.query.pages) ? Object.values(d.query.pages) : [];
   return pages.filter(p => p.extract && p.extract.length > 40).map(p => ({
     title: p.title, text: p.extract.slice(0, 4000),
     url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(p.title.replace(/ /g, '_'))}`,
-    site: lang === 'ar' ? 'ويكيبيديا' : 'Wikipedia', q: 2
+    site: lang === 'ar' ? 'ويكيبيديا' : 'Wikipedia', q: 6
+  }));
+}
+async function wikiTitle(lang, title) {
+  const t = String(title || '').replace(/[\[\]{}|]/g, ' ').trim().slice(0, 120);
+  if (!t) return [];
+  const d = await j(`https://${lang}.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(t)}&redirects=1&prop=extracts&explaintext=1&exlimit=max&format=json&origin=*`, 8000, { headers: UA });
+  const pages = (d && d.query && d.query.pages) ? Object.values(d.query.pages) : [];
+  return pages.filter(p => p.extract && p.extract.length > 120 && !p.missing).map(p => ({
+    title: p.title, text: p.extract.slice(0, 4000),
+    url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(p.title.replace(/ /g, '_'))}`,
+    site: lang === 'ar' ? 'ويكيبيديا' : 'Wikipedia', q: 9
   }));
 }
 async function wikimedia(lang, q, n = 4) {
   const d = await j(`https://api.wikimedia.org/core/v1/wikipedia/${lang}/search/page?q=${encodeURIComponent(q.slice(0, 200))}&limit=${n}`);
   return ((d && d.pages) || []).map(p => ({
     title: p.title, text: strip(p.excerpt), url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(p.key || p.title)}`,
-    site: 'Wikimedia', q: 2
+    site: 'Wikimedia', q: 5
   }));
 }
 async function openalex(q) {
@@ -237,12 +250,19 @@ async function retrieve(q) {
     x.sc = keys.reduce((n, k) => n + (h.indexOf(norm(k)) >= 0 ? 1 : 0), 0) + (x.q || 0);
   });
   all.sort((a, b) => b.sc - a.sc);
-  const per = {}; const out = []; let chars = 0;
+  return mergeSrcs(all, 10, 12000);
+}
+
+function mergeSrcs(all, cap, maxChars) {
+  cap = cap || 12; maxChars = maxChars || 13000;
+  const per = {}; const out = []; const seen = new Set(); let chars = 0;
   for (const x of all) {
-    if (out.length >= 10 || chars > 12000) break;
+    if (out.length >= cap || chars > maxChars) break;
+    const u = x.url || (x.site + ':' + x.title);
+    if (seen.has(u)) continue; seen.add(u);
     const k = x.site || '';
-    if ((per[k] = (per[k] || 0) + 1) > 4) continue;
-    out.push(x); chars += Math.min((x.text || '').length, 1500);
+    if ((per[k] = (per[k] || 0) + 1) > (k === 'Crossref' || k === 'OpenAlex' ? 2 : 3)) continue;
+    out.push(x); chars += Math.min((x.text || '').length, 1200);
   }
   return out;
 }
@@ -264,7 +284,9 @@ function aiText(r) {
   return '';
 }
 
+let LAST = { src: '', err: '' };
 async function ask(env, sys, user) {
+  LAST = { src: '', err: '' };
   if (env && env.AI) {
     for (const m of AI_MODELS) {
       try {
@@ -273,20 +295,27 @@ async function ask(env, sys, user) {
           max_tokens: 1400
         });
         const t = aiText(r).trim();
-        if (t.length > 5) return t;
+        if (t.length > 5) { LAST.src = 'cf:' + m; return t; }
       } catch (e) {}
     }
   }
   // 2) Groq (free tier, key from the vault) — automatic fallback when Workers AI quota is out
   if (env && env.GROQ_API_KEY) {
-    for (const gm of ['llama-3.3-70b-versatile', 'openai/gpt-oss-20b', 'meta-llama/llama-4-scout-17b-16e-instruct']) {
-      const g = await j('https://api.groq.com/openai/v1/chat/completions', 30000, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + env.GROQ_API_KEY },
-        body: JSON.stringify({ model: gm, temperature: 0.3, max_tokens: 1400, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] })
-      });
-      const gt = aiText(g).trim();
-      if (gt.length > 5) return gt;
+    const gh = { 'content-type': 'application/json', authorization: 'Bearer ' + env.GROQ_API_KEY };
+    const gcall = async (gm, sysTxt, maxTok) => {
+      const body = JSON.stringify({ model: gm, temperature: 0.3, max_tokens: maxTok, messages: [{ role: 'system', content: sysTxt }, { role: 'user', content: user }] });
+      let g = await j('https://api.groq.com/openai/v1/chat/completions', 30000, { method: 'POST', headers: gh, body });
+      if (!g) { await new Promise(r => setTimeout(r, 1500)); g = await j('https://api.groq.com/openai/v1/chat/completions', 30000, { method: 'POST', headers: gh, body }); }
+      return aiText(g).trim();
+    };
+    for (const gm of ['openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct']) {
+      const gt = await gcall(gm, sys, 1400);
+      if (gt.length > 5) { LAST.src = 'groq:' + gm; return gt; }
+    }
+    const compact = sys.length > 4500 ? (sys.slice(0, 2600) + '\n...\n' + sys.slice(-1800)) : sys;
+    for (const gm of ['llama-3.1-8b-instant', 'openai/gpt-oss-20b']) {
+      const gt = await gcall(gm, compact, 900);
+      if (gt.length > 5) { LAST.src = 'groq-compact:' + gm; return gt; }
     }
   }
   const d = await j('https://api.apiaifree.com/v1/chat/completions', 40000, {
@@ -294,18 +323,21 @@ async function ask(env, sys, user) {
     body: JSON.stringify({ model: 'gpt-4o-mini', stream: false, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] })
   });
   let t = aiText(d);
-  if (t && String(t).trim().length > 5) return String(t).trim();
+  if (t && String(t).trim().length > 5) { LAST.src = 'apiaifree'; return String(t).trim(); }
   const t3 = await txt('https://text.pollinations.ai/' + encodeURIComponent((sys.slice(-900) + '\n\n' + user).slice(0, 3000)) + '?model=openai', 35000);
   return (t3 || '').trim();
 }
 
 function attribute(answer, srcs) {
-  const norm = t => String(t).replace(/[\s,\.\u066C\u060C]/g, '');
-  const nums = [...new Set([...answer.matchAll(/\d[\d,\.]{2,}/g)].map(m => m[0].replace(/[,\.]/g, '')).filter(x => x.length >= 3 && !(x.length === 4 && /^(19|20)/.test(x))))]
-    .sort((a, b) => b.length - a.length).slice(0, 3);
+  const norm = t => String(t).replace(/[\s,\.\u066C\u060C\u00A0\u202F]/g, '');
+  const cand = [...answer.matchAll(/\d+(?:[,\u066C\u00A0\u202F \.]\d{3})+/g)].map(m => m[0]);
+  const plain = [...answer.matchAll(/\d{5,}/g)].map(m => m[0]);
+  const nums = [...new Set(cand.concat(plain).map(x => x.replace(/[\s,\.\u066C\u00A0\u202F]/g, '')))]
+    .filter(x => x.length >= 4 && !/^(19|20)\d\d$/.test(x))
+    .sort((a, b) => b.length - a.length).slice(0, 2);
   const lines = []; let missing = 0;
   for (const nu of nums) {
-    const hit = srcs.find(x => norm(x.text).indexOf(nu) >= 0 || norm(x.text).indexOf(nu.slice(0, 4)) >= 0);
+    const hit = srcs.find(x => norm(x.text).indexOf(nu) >= 0);
     if (hit) lines.push(nu + ' — ' + (hit.site || '') + (hit.title ? ': ' + String(hit.title).slice(0, 70) : ''));
     else missing++;
   }
@@ -329,18 +361,29 @@ async function histAdd(env, chatId, q, a) {
   } catch (e) {}
 }
 
+async function enPlan(env, q) {
+  const t = await ask(env, 'You help search English sources for an Arabic question. Output exactly two lines and nothing else. Line 1: a short English search query (3-8 words). Line 2: the exact title of the English Wikipedia article that best answers the question (just the title).', q);
+  const lines = String(t || '').split(/\n+/).map(x => x.replace(/^[\s\-*\d.\u2022)]+/, '').replace(/["'`]/g, '').replace(/^(line\s*1|line\s*2|query|title)\s*[:\-]\s*/i, '').trim()).filter(Boolean);
+  const clean = x => (x && x.length >= 3 && x.length <= 140 && !isAr(x)) ? x : '';
+  return { q: clean(lines[0] || ''), title: clean(lines[1] || lines[0] || '') };
+}
+
 async function answerFor(q, env, chatId) {
-  let srcs = await retrieve(q);
+  const ar = isAr(q);
+  const plan = ar ? await enPlan(env, q) : { q: '', title: '' };
+  const enq = plan.q;
+  const pair = await Promise.all([
+    retrieve(q),
+    enq ? retrieve(enq) : Promise.resolve([]),
+    plan.title ? wikiTitle('en', plan.title) : Promise.resolve([])
+  ]);
+  const arS = pair[0], enS = pair[1], exact = pair[2];
+  const srcs = (enq || exact.length) ? mergeSrcs(exact.concat(enS, arS), 10, 7000) : arS;
   const hist = await histGet(env, chatId);
-  if (srcs.length < 5 && isAr(q)) {
-    const en = await ask(env, 'Translate this question into a short English search query of 3-8 words. Output only the query.', q);
-    const enq = String(en || '').replace(/[\n"']/g, ' ').trim().slice(0, 120);
-    if (enq && !isAr(enq)) { const more = await retrieve(enq); if (more.length > srcs.length) srcs = srcs.concat(more); }
-  }
   const histTxt = hist.length ? '\n\nCONVERSATION SO FAR (use it: keep context, pronouns and preferences):\n' + hist.map(h => 'User: ' + h.q + '\nYou: ' + h.a).join('\n') : '';
   const sys = 'You are Chat X, a smart assistant developed by Mohamed Farag (محمد فرج). You CAN generate images (the user just writes a description), answer with open sources, send a mini game link, and manage Telegram groups. Never say you cannot make images. If the question is in Arabic, the ENTIRE answer must be in Egyptian Arabic, with no English sentences. Otherwise reply in their language. Be direct and useful, no greeting unless asked. Never mention other models or companies. Never invent: if the sources do not contain the answer, say plainly that you could not find it and suggest how to narrow the question. Any number, statistic, date or price must be attributed next to it with its source name and year; if sources disagree, give the range and say who says what.'
-    + ' Length rule: a simple factual question gets 1-3 sentences; a comparison, how-to or why question gets a structured answer with the key points. Never pad.' + histTxt
-    + (srcs.length ? '\n\nSOURCES (open licensed):\n' + srcs.map((x, i) => `[${i + 1}] ${x.title} (${x.site})\n${String(x.text).slice(0, 1500)}`).join('\n\n')
+    + ' Length rule: a simple factual question gets 1-3 sentences; a comparison, how-to or why question gets a structured answer with the key points. Never pad.' + ' Relevance: ignore any source that is clearly about a different thing (a film, song or person that happens to share words with the question). Use the source that best matches the question even if it only covers part of it, and answer from it. Sources may be in English; answer in Egyptian Arabic anyway.' + histTxt
+    + (srcs.length ? '\n\nSOURCES (open licensed):\n' + srcs.map((x, i) => `[${i + 1}] ${x.title} (${x.site})\n${String(x.text).slice(0, 700)}`).join('\n\n')
       : '\n\nNO SOURCES were found. Do not guess; say you could not find reliable information.');
   let a = await ask(env, sys, q);
   if (!a) return { text: 'الخدمة المجانية مشغولة دلوقتي، جرّب تاني بعد شوية.', srcs };
@@ -563,10 +606,29 @@ export default {
         }
         return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
       }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('wiki')) {
+        const qq = url.searchParams.get('wiki'); const t0 = Date.now(); const out = {};
+        try {
+          const r = await fetch('https://ar.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=' + encodeURIComponent(qq) + '&gsrlimit=3&prop=extracts&explaintext=1&exlimit=max&format=json&origin=*');
+          out.status = r.status;
+          const d = await r.json();
+          out.pages = d && d.query && d.query.pages ? Object.keys(d.query.pages).length : 0;
+        } catch (e) { out.err = String(e && e.message || e).slice(0, 200); }
+        out.ms = Date.now() - t0;
+        return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
       if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('t')) {
         const q = url.searchParams.get('t'); const t0 = Date.now(); const out = {};
         out.apiaifree = String(await txt('https://api.apiaifree.com/v1/chat/completions', 30000, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-4o-mini', stream: false, messages: [{ role: 'user', content: q }] }) })).slice(0, 160);
         out.pollget = String(await txt('https://text.pollinations.ai/' + encodeURIComponent(q) + '?model=openai', 30000)).slice(0, 160);
+        out.ms = Date.now() - t0;
+        return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('plan')) {
+        const q = url.searchParams.get('plan'); const t0 = Date.now(); const out = { q };
+        out.plan = await enPlan(env, q); out.planMs = Date.now() - t0; out.provider = LAST.src;
+        out.exact = (await wikiTitle('en', out.plan.title)).map(x => x.title);
+        out.enwiki = (await wiki('en', out.plan.q || q, 4)).map(x => x.title);
         out.ms = Date.now() - t0;
         return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
       }
@@ -575,9 +637,9 @@ export default {
         const t0 = Date.now();
         const r = await answerFor(q, env);
         return new Response(JSON.stringify({
-          q, ms: Date.now() - t0, chars: (r.text || '').length,
+          q, ms: Date.now() - t0, chars: (r.text || '').length, provider: LAST.src,
           answer: r.text,
-          sources: (r.srcs || []).slice(0, 5).map(x => ({ site: x.site, title: x.title, url: x.url }))
+          sources: (r.srcs || []).slice(0, url.searchParams.get('full') ? 20 : 5).map(x => ({ site: x.site, title: x.title, url: x.url }))
         }), { headers: { 'content-type': 'application/json; charset=utf-8' } });
       }
       if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET) {
