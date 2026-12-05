@@ -336,7 +336,6 @@ async function logEvent(env, obj) {
 const IMG_MODELS = ['@cf/leonardo/lucid-origin', '@cf/black-forest-labs/flux-1-schnell'];
 
 async function genImage(env, prompt, model) {
-  if (!env.AI) return null;
   const list = model ? [model] : IMG_MODELS;
   for (const m of list) {
     try {
@@ -347,6 +346,15 @@ async function genImage(env, prompt, model) {
       return new Blob([bin], { type: 'image/jpeg' });
     } catch (e) {}
   }
+  // keyless fallback: Pollinations image API (no key, no quota)
+  try {
+    const u = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(prompt.slice(0, 500)) + '?width=1024&height=1024&nologo=true&model=flux';
+    const r = await fetch(u);
+    if (r.ok) {
+      const buf = await r.arrayBuffer();
+      if (buf.byteLength > 5000) return new Blob([buf], { type: 'image/jpeg' });
+    }
+  } catch (e) {}
   return null;
 }
 
@@ -382,6 +390,50 @@ async function getMe(env) {
 
 const GAME_URL = 'https://chatx-bot.mofarag.workers.dev/game';
 const GAME_HTML = '<!doctype html>\n<html lang="ar" dir="rtl"><head>\n<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>لعبة الذاكرة — Chat X</title>\n<style>\n:root{--bg:#0f1020;--card:#1b1d35;--acc:#7c5cff;--ok:#22c55e}\n*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}\nbody{margin:0;font-family:system-ui,"Segoe UI",Tahoma,sans-serif;background:radial-gradient(circle at 30% 0%,#241a4d,#0f1020 60%);color:#fff;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px}\nh1{font-size:20px;margin:0 0 4px}\n.sub{opacity:.7;font-size:13px;margin-bottom:14px}\n.bar{display:flex;gap:14px;font-size:14px;margin-bottom:12px;background:#ffffff12;padding:8px 14px;border-radius:999px}\n.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;width:min(94vw,420px)}\n.tile{aspect-ratio:1;border-radius:14px;background:linear-gradient(145deg,#2a2c50,#1b1d35);display:flex;align-items:center;justify-content:center;font-size:26px;cursor:pointer;transition:transform .18s,background .18s;user-select:none}\n.tile.flip{background:linear-gradient(145deg,#7c5cff,#4b2fd6);transform:rotateY(0)}\n.tile.done{background:linear-gradient(145deg,#14532d,#22c55e);opacity:.85}\n.tile:active{transform:scale(.96)}\n.win{margin-top:16px;font-size:17px;color:var(--ok);font-weight:700}\nbutton{margin-top:14px;background:var(--acc);color:#fff;border:0;padding:11px 22px;border-radius:999px;font-size:15px;font-weight:600}\nfooter{margin-top:18px;font-size:12px;opacity:.5}\na{color:#a99bff}\n</style></head><body>\n<h1>🧠 لعبة الذاكرة</h1>\n<div class="sub">اقلّب الكروت ولاقي كل زوج متشابه</div>\n<div class="bar"><span>الحركات: <b id="mv">0</b></span><span>الوقت: <b id="tm">0</b>ث</span><span>أزواج: <b id="pr">0</b>/8</span></div>\n<div class="grid" id="g"></div>\n<div class="win" id="w"></div>\n<button id="r" onclick="init()">لعبة جديدة</button>\n<footer>Chat X — تطوير محمد فرج · <a href="https://chatx-mofarag.pages.dev">النسخة الويب</a></footer>\n<script>\nconst E=["🐱","🚀","🌙","🍉","🎧","⚽","🌵","🔥"];\nlet first=null,lock=false,moves=0,pairs=0,t0=0,timer=null;\nconst g=document.getElementById("g");\nfunction init(){\n  clearInterval(timer);first=null;lock=false;moves=0;pairs=0;t0=Date.now();\n  document.getElementById("mv").textContent=0;document.getElementById("pr").textContent=0;\n  document.getElementById("w").textContent="";\n  const d=[...E,...E].sort(()=>Math.random()-.5);\n  g.innerHTML=d.map((e,i)=>`<div class="tile" data-i="${i}" data-e="${e}"></div>`).join("");\n  timer=setInterval(()=>{document.getElementById("tm").textContent=Math.floor((Date.now()-t0)/1000)},500);\n  document.getElementById("tm").textContent=0;\n}\ng.addEventListener("click",ev=>{\n  const el=ev.target.closest(".tile"); if(!el||lock||el.classList.contains("flip")||el.classList.contains("done"))return;\n  el.classList.add("flip");el.textContent=el.dataset.e;\n  if(!first){first=el;return}\n  moves++;document.getElementById("mv").textContent=moves;\n  if(first.dataset.e===el.dataset.e){\n    first.classList.add("done");el.classList.add("done");first=null;pairs++;\n    document.getElementById("pr").textContent=pairs;\n    if(pairs===8){clearInterval(timer);const s=Math.floor((Date.now()-t0)/1000);\n      document.getElementById("w").textContent=`🎉 خلصتها في ${moves} حركة و ${s} ثانية!`;}\n  }else{\n    lock=true;const a=first,b=el;first=null;\n    setTimeout(()=>{a.classList.remove("flip");b.classList.remove("flip");a.textContent="";b.textContent="";lock=false},700);\n  }\n});\ninit();\n</script></body></html>\n';
+
+const MENU = {
+  text: '<b>أهلاً بيك في Chat X</b> 👋\nبجاوب على أي سؤال بالعربي من مصادر مفتوحة، وكل رقم بنسبه لمصدره.\nتحب تبدأ بإيه؟',
+  keyboard: { inline_keyboard: [
+    [{ text: '🔎 سؤال وبحث', callback_data: 's:ask' }, { text: '🎨 صور', callback_data: 's:img' }],
+    [{ text: '🎬 فيديو', callback_data: 's:vid' }, { text: '🎮 ألعاب', callback_data: 's:game' }],
+    [{ text: '📚 مصادر', callback_data: 's:src' }, { text: '🧰 أدوات', callback_data: 's:tools' }],
+    [{ text: 'ℹ️ عن البوت', callback_data: 's:about' }]
+  ] }
+};
+
+const SECTIONS = {
+  ask: { text: '<b>🔎 سؤال وبحث</b>\nاكتب سؤالك بالعربي عادي وأنا برد بمصادر وأرقام منسوبة.\nجرّب واحد من دول:', keyboard: { inline_keyboard: [
+    [{ text: 'عدد سكان مصر 2026', callback_data: 'q:ask|عدد سكان مصر 2026' }],
+    [{ text: 'تأثير الكافيين على النوم', callback_data: 'q:ask|ما تأثير الكافيين على النوم؟' }],
+    [{ text: 'ليه السماء زرقاء؟', callback_data: 'q:ask|ليه السماء زرقاء؟' }],
+    [{ text: '⬅️ رجوع', callback_data: 'home' }]
+  ] } },
+  img: { text: '<b>🎨 صور</b>\nاكتب وصف عربي واضح وأنا أولّد الصورة.\nأمثلة جاهزة:', keyboard: { inline_keyboard: [
+    [{ text: 'قطة على كتب', callback_data: 'q:img|قطة صغيرة بني على كومة كتب' }],
+    [{ text: 'منظر طبيعي', callback_data: 'q:img|منظر طبيعي جبال وقت الغروب' }],
+    [{ text: 'شعار بسيط', callback_data: 'q:img|شعار بسيط لحرف X بلون بنفسجي على خلفية داكنة' }],
+    [{ text: '⬅️ رجوع', callback_data: 'home' }]
+  ] } },
+  vid: { text: '<b>🎬 فيديو</b>\nتوليد الفيديو محتاج خدمة مدفوعة، ومحمد مش بيدفع.\nاللي أقدر أعمله: صورة عالية الجودة + وصف مشاهد جاهز للفيديو.', keyboard: { inline_keyboard: [
+    [{ text: 'اعمل صورة مشهد', callback_data: 'q:img|مشهد سينمائي واسع لمدينة عند الغروب' }],
+    [{ text: '⬅️ رجوع', callback_data: 'home' }]
+  ] } },
+  game: { text: '<b>🎮 ألعاب</b>\nلعبة الذاكرة بتشتغل على الموبايل على طول.', keyboard: { inline_keyboard: [
+    [{ text: '▶️ افتح لعبة الذاكرة', callback_data: 'q:game' }],
+    [{ text: '⬅️ رجوع', callback_data: 'home' }]
+  ] } },
+  src: { text: '<b>📚 المصادر المفتوحة</b>\nويكيبيديا وويكيميديا · OpenAlex · Crossref · PubMed · DOAJ · البنك الدولي · GOV.UK · Open Library · بحث ويب\nكلها مجانية بدون مفاتيح مدفوعة.', keyboard: { inline_keyboard: [
+    [{ text: 'اسأل سؤال فيه رقم', callback_data: 'q:ask|عدد سكان مصر 2026' }],
+    [{ text: '⬅️ رجوع', callback_data: 'home' }]
+  ] } },
+  tools: { text: '<b>🧰 أدوات</b>\n• نسبة الأرقام لكل مصدر\n• تحويل الوصف العربي لوصف صورة إنجليزي دقيق\n• إدارة جروبات: ترحيب، قوانين، كتم، طرد، تحذيرات، إحصائيات', keyboard: { inline_keyboard: [
+    [{ text: 'الأوامر كلها', callback_data: 'q:help' }],
+    [{ text: '⬅️ رجوع', callback_data: 'home' }]
+  ] } },
+  about: { text: '<b>ℹ️ عن البوت</b>\nChat X — تطوير محمد فرج (Mohamed Farag)\nالنسخة: v5-menu\nالويب: https://chatx-mofarag.pages.dev\nالكود: https://github.com/mohamed99900-spec/chatx-bot', keyboard: { inline_keyboard: [
+    [{ text: '⬅️ رجوع', callback_data: 'home' }]
+  ] } }
+};
 
 let DRY = false;
 const DRYLOG = [];
@@ -483,6 +535,13 @@ export default {
         }
         return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
       }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('t')) {
+        const q = url.searchParams.get('t'); const t0 = Date.now(); const out = {};
+        out.apiaifree = String(await txt('https://api.apiaifree.com/v1/chat/completions', 30000, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-4o-mini', stream: false, messages: [{ role: 'user', content: q }] }) })).slice(0, 160);
+        out.pollget = String(await txt('https://text.pollinations.ai/' + encodeURIComponent(q) + '?model=openai', 30000)).slice(0, 160);
+        out.ms = Date.now() - t0;
+        return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
       if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('ask')) {
         const q = url.searchParams.get('ask');
         const t0 = Date.now();
@@ -517,6 +576,7 @@ export default {
 
 
 async function handleUpdate(upd, env) {
+  if (upd.callback_query) return handleCallback(upd.callback_query, env);
   const msg = upd.message || upd.edited_message;
   if (!msg) return;
 
@@ -629,8 +689,8 @@ async function handleUpdate(upd, env) {
   }
 
   // slash commands
-  if (text.indexOf('/start') === 0) {
-    await send(env, chatId, 'أهلاً 👋 أنا <b>Chat X</b> — بجاوب من مصادر مفتوحة وبنسب كل رقم لمصدره.\n\nابعت سؤالك على طول.\nلصورة: اكتب «اعمل صورة ...».\nللمصادر: اكتب «مصادر».\nللتعريف: اكتب «عن التطبيق».', msg.message_id);
+  if (text.indexOf('/start') === 0 || /^(القائمة|المنيو|ابدأ|start)\s*$/.test(text)) {
+    await tg(env, 'sendMessage', { chat_id: chatId, text: MENU.text, parse_mode: 'HTML', reply_markup: MENU.keyboard });
     return;
   }
   if (text.indexOf('/مصادر') === 0 || text.indexOf('/sources') === 0 || /^مصادر\s*$/.test(text) || /^المصادر\s*$/.test(text)) {
@@ -696,4 +756,52 @@ async function handleUpdate(upd, env) {
   const { text: ans } = await answerFor(q, env);
   const ok = await send(env, chatId, esc(ans), msg.message_id);
   await logEvent(env, { at: new Date().toISOString(), chat_id: chatId, chat_type: msg.chat.type, text: q.slice(0, 120), ans_chars: (ans || '').length, ms: Date.now() - t0, sent: ok, attributed: (ans || '').indexOf('📌') >= 0 });
+}
+
+
+async function handleCallback(cq, env) {
+  const chatId = cq.message && cq.message.chat ? cq.message.chat.id : null;
+  const msgId = cq.message ? cq.message.message_id : null;
+  const data = cq.data || '';
+  await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id });
+  if (!chatId) return;
+
+  if (data === 'home') {
+    await tg(env, 'editMessageText', { chat_id: chatId, message_id: msgId, text: MENU.text, parse_mode: 'HTML', reply_markup: MENU.keyboard });
+    return;
+  }
+  if (data.indexOf('s:') === 0) {
+    const sec = SECTIONS[data.slice(2)];
+    if (sec) await tg(env, 'editMessageText', { chat_id: chatId, message_id: msgId, text: sec.text, parse_mode: 'HTML', reply_markup: sec.keyboard });
+    return;
+  }
+  if (data.indexOf('q:') === 0) {
+    const payload = data.slice(2);
+    const bar = payload.indexOf('|');
+    const kind = bar >= 0 ? payload.slice(0, bar) : payload;
+    const arg = bar >= 0 ? payload.slice(bar + 1) : '';
+
+    if (kind === 'game') {
+      await tg(env, 'sendMessage', { chat_id: chatId, text: '🎮 <b>لعبة الذاكرة</b> — افتح اللينك والعب على طول:\n' + GAME_URL, parse_mode: 'HTML', disable_web_page_preview: true });
+      return;
+    }
+    if (kind === 'help') {
+      await tg(env, 'sendMessage', { chat_id: chatId, text: '<b>الأوامر</b>\n• أي سؤال: اكتبه عادي.\n• صورة: «اعمل صورة ...».\n• لعبة: «عايز ألعب لعبة».\n• جروبات: «القوانين»، «القوانين: ...»، «اكتم»، «اطرد»، «حذر»، «الاحصائيات».', parse_mode: 'HTML' });
+      return;
+    }
+    if (kind === 'img') {
+      const en = await imagePromptEN(env, arg);
+      const blob = await genImage(env, en || arg);
+      if (blob) await sendPhoto(env, chatId, blob, '🎨 ' + arg.slice(0, 150) + '\n🖼 ' + String(en || arg).slice(0, 200) + '\n— Chat X (محمد فرج)', null);
+      else await send(env, chatId, 'توليد الصورة فشل، جرّب تاني.', null);
+      return;
+    }
+    if (kind === 'ask') {
+      const t0 = Date.now();
+      const { text: ans } = await answerFor(arg, env);
+      await send(env, chatId, esc(ans), null);
+      await logEvent(env, { at: new Date().toISOString(), chat_id: chatId, chat_type: 'callback', text: arg.slice(0, 120), ans_chars: (ans || '').length, ms: Date.now() - t0, sent: true, attributed: (ans || '').indexOf('📌') >= 0 });
+      return;
+    }
+  }
 }
