@@ -370,14 +370,13 @@ async function enPlan(env, q) {
 
 async function answerFor(q, env, chatId) {
   const ar = isAr(q);
-  const plan = ar ? await enPlan(env, q) : { q: '', title: '' };
-  const enq = plan.q;
-  const pair = await Promise.all([
-    retrieve(q),
+  const first = await Promise.all([retrieve(q), ar ? enPlan(env, q) : Promise.resolve({ q: '', title: '' })]);
+  const arS = first[0]; const plan = first[1]; const enq = plan.q;
+  const second = await Promise.all([
     enq ? retrieve(enq) : Promise.resolve([]),
     plan.title ? wikiTitle('en', plan.title) : Promise.resolve([])
   ]);
-  const arS = pair[0], enS = pair[1], exact = pair[2];
+  const enS = second[0], exact = second[1];
   const srcs = (enq || exact.length) ? mergeSrcs(exact.concat(enS, arS), 10, 7000) : arS;
   const hist = await histGet(env, chatId);
   const histTxt = hist.length ? '\n\nCONVERSATION SO FAR (use it: keep context, pronouns and preferences):\n' + hist.map(h => 'User: ' + h.q + '\nYou: ' + h.a).join('\n') : '';
@@ -386,7 +385,14 @@ async function answerFor(q, env, chatId) {
     + (srcs.length ? '\n\nSOURCES (open licensed):\n' + srcs.map((x, i) => `[${i + 1}] ${x.title} (${x.site})\n${String(x.text).slice(0, 700)}`).join('\n\n')
       : '\n\nNO SOURCES were found. Do not guess; say you could not find reliable information.');
   let a = await ask(env, sys, q);
-  if (!a) return { text: 'الخدمة المجانية مشغولة دلوقتي، جرّب تاني بعد شوية.', srcs };
+  if (!a) {
+    const best = srcs.filter(x => x.text && String(x.text).length > 80).slice(0, 2);
+    if (best.length) {
+      const body = best.map(x => '• ' + String(x.text).replace(/\s+/g, ' ').slice(0, 320).trim() + '\n' + x.url).join('\n\n');
+      return { text: 'الموديل المجاني مشغول دلوقتي، فده أهم اللي لقيته في المصادر:\n\n' + body, srcs };
+    }
+    return { text: 'الخدمة المجانية مشغولة دلوقتي، جرّب تاني بعد شوية.', srcs };
+  }
   a = attribute(a, srcs);
   return { text: a, srcs };
 }
