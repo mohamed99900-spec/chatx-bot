@@ -166,33 +166,41 @@ async function retrieve(q) {
 }
 
 // ---------- answer ----------
-async function ask(env, sys, user) {
-  // 1) Cloudflare Workers AI (free tier, bound in the Worker settings)
-  if (env && env.AI) {
-    try {
-      const r = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
-        messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
-        max_tokens: 1200
-      });
-      const t = (r && (r.response || (r.result && r.result.response))) || '';
-      if (t && String(t).length > 5) return String(t).trim();
-    } catch (e) {}
+const AI_MODELS = ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/openai/gpt-oss-20b', '@cf/meta/llama-3.3-70b-instruct-fp8-fast'];
+
+function aiText(r) {
+  if (!r) return '';
+  if (typeof r === 'string') return r;
+  if (r.response) return String(r.response);
+  const c = r.choices && r.choices[0];
+  if (c) {
+    if (c.message && typeof c.message.content === 'string') return c.message.content;
+    if (c.message && Array.isArray(c.message.content)) return c.message.content.map(p => p.text || '').join('');
+    if (typeof c.text === 'string') return c.text;
   }
-  // 2) apiaifree (keyless)
+  if (typeof r.result === 'string') return r.result;
+  return '';
+}
+
+async function ask(env, sys, user) {
+  if (env && env.AI) {
+    for (const m of AI_MODELS) {
+      try {
+        const r = await env.AI.run(m, {
+          messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
+          max_tokens: 1400
+        });
+        const t = aiText(r).trim();
+        if (t.length > 5) return t;
+      } catch (e) {}
+    }
+  }
   const d = await j('https://api.apiaifree.com/v1/chat/completions', 40000, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'gpt-4o-mini', stream: false, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] })
   });
-  let t = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content;
-  if (t && String(t).length > 5) return String(t).trim();
-  // 3) Pollinations POST
-  const d2 = await j('https://text.pollinations.ai/openai', 40000, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'openai', private: true, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] })
-  });
-  t = d2 && d2.choices && d2.choices[0] && d2.choices[0].message && d2.choices[0].message.content;
-  if (t && String(t).length > 5) return String(t).trim();
-  // 4) Pollinations GET (no system prompt; put the rules into the user text)
+  let t = aiText(d);
+  if (t && String(t).trim().length > 5) return String(t).trim();
   const t3 = await txt('https://text.pollinations.ai/' + encodeURIComponent((sys.slice(-900) + '\n\n' + user).slice(0, 3000)) + '?model=openai', 35000);
   return (t3 || '').trim();
 }
@@ -208,14 +216,14 @@ function attribute(answer, srcs) {
     else missing++;
   }
   let out = answer;
-  if (lines.length) out += '\n\n📌 نسبة الأرقام: ' + lines.join(' · ');
+  if (lines.length) out += '\n\n📌 <b>مصادر الأرقام:</b>\n' + lines.map(l => '• ' + l).join('\n');
   else if (missing) out += '\n\n⚠️ الرقم مش موجود حرفيًا في المصادر، خده كتقدير.';
   return out;
 }
 
 async function answerFor(q, env) {
   const srcs = await retrieve(q);
-  const sys = 'You are Chat X, a smart assistant developed by Mohamed Farag (محمد فرج). Reply in Egyptian Arabic when the user writes Arabic, otherwise in their language. Be direct and useful, no greeting unless asked. Never mention other models or companies. Never invent: if the sources do not contain the answer, say plainly that you could not find it and suggest how to narrow the question. Any number, statistic, date or price must be attributed next to it with its source name and year; if sources disagree, give the range and say who says what.'
+  const sys = 'You are Chat X, a smart assistant developed by Mohamed Farag (محمد فرج). You CAN generate images (the user just writes a description), answer with open sources, send a mini game link, and manage Telegram groups. Never say you cannot make images. Reply in Egyptian Arabic when the user writes Arabic, otherwise in their language. Be direct and useful, no greeting unless asked. Never mention other models or companies. Never invent: if the sources do not contain the answer, say plainly that you could not find it and suggest how to narrow the question. Any number, statistic, date or price must be attributed next to it with its source name and year; if sources disagree, give the range and say who says what.'
     + (srcs.length ? '\n\nSOURCES (open licensed):\n' + srcs.map((x, i) => `[${i + 1}] ${x.title} (${x.site})\n${String(x.text).slice(0, 1500)}`).join('\n\n')
       : '\n\nNO SOURCES were found. Do not guess; say you could not find reliable information.');
   let a = await ask(env, sys, q);
@@ -227,6 +235,7 @@ async function answerFor(q, env) {
 // ---------- telegram ----------
 function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 async function send(env, chatId, text, replyTo) {
+  if (DRY) { DRYLOG.push({ kind: 'text', chat_id: chatId, text: String(text).slice(0, 600) }); return true; }
   const chunks = [];
   let rest = text;
   while (rest.length > 3800) { chunks.push(rest.slice(0, 3800)); rest = rest.slice(3800); }
@@ -239,45 +248,372 @@ async function send(env, chatId, text, replyTo) {
   }
 }
 
+async function logEvent(env, obj) {
+  if (!env || !env.LOG) return;
+  try { await env.LOG.put('t:' + Date.now() + ':' + Math.random().toString(36).slice(2, 6), JSON.stringify(obj), { expirationTtl: 604800 }); } catch (e) {}
+}
+
+const IMG_MODELS = ['@cf/leonardo/lucid-origin', '@cf/black-forest-labs/flux-1-schnell'];
+
+async function genImage(env, prompt, model) {
+  if (!env.AI) return null;
+  const list = model ? [model] : IMG_MODELS;
+  for (const m of list) {
+    try {
+      const r = await env.AI.run(m, { prompt: prompt, steps: 4 });
+      const b64 = r && (r.image || (r.result && r.result.image));
+      if (!b64) continue;
+      const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+      return new Blob([bin], { type: 'image/jpeg' });
+    } catch (e) {}
+  }
+  return null;
+}
+
+async function sendPhoto(env, chatId, blob, caption, replyTo) {
+  if (DRY) { DRYLOG.push({ kind: 'photo', chat_id: chatId, caption: String(caption || '').slice(0, 300), bytes: blob ? blob.size : 0 }); return true; }
+  const fd = new FormData();
+  fd.append('chat_id', String(chatId));
+  if (caption) fd.append('caption', caption.slice(0, 900));
+  if (replyTo) fd.append('reply_to_message_id', String(replyTo));
+  fd.append('photo', blob, 'chatx.jpg');
+  try {
+    const r = await fetch(`${TELE}${env.BOT_TOKEN}/sendPhoto`, { method: 'POST', body: fd });
+    return r.ok;
+  } catch (e) { return false; }
+}
+
+const ASK_IMG = /(بتعمل|بتعرف\s*تعمل|تقدر\s*تعمل|ممكن\s*تعمل|بتقدر\s*تعمل|بتعملوا|تعملوا)\s*(صور|صورة|صوره|رسم|تصميم|فيديو)|هل\s*(بتعمل|تعمل)\s*(صور|صورة)|بتعمل\s*صور/i;
+const ASK_CAPS = /(بتعمل|تعمل|بتقدر\s*تعمل|تقدر\s*تعمل|بتعرف\s*تعمل)\s*(ايه|إيه|شغل|حاجات)|امكانياتك|إمكانياتك|بتساعد\s*في\s*ايه/i;
+
+const IMG_RE = /(اعمل|أعمل|اصنع|إصنع|ارسم|أرسم|ولّد|ولد|صمم|صمّم|صمملي|صمّملي|صوّر|صورلي|هاتلي|عايز|عاوز|اعمللي|أعمللي)\s*(لي|لى|لىّ|ليا)?\s*(صورة|صوره|رسمة|رسمه|لوجو|شعار|بوستر|تصميم|ايقونة|أيقونة|خلفية)/i;
+const IMG_RE2 = /^(صورة|صوره|رسمة|رسمه)\s+(.+)/i;
+const IMG_EN = /^(draw|generate|create|make)\s+(an?\s+)?(image|picture|photo|logo)\b(.*)/i;
+
+function imagePrompt(t) {
+  let m = t.match(IMG_EN);
+  if (m) return (m[4] || '').replace(/^[\s:,-]+/, '').trim();
+  m = t.match(IMG_RE2);
+  if (m) return m[2].trim();
+  m = t.match(IMG_RE);
+  if (m) {
+    const idx = t.indexOf(m[3]);
+    let rest = t.slice(idx + m[3].length).replace(/^[\s:,-]+/, '').replace(/^(عن|من|لـ|ل|بتاع|ب|فوق|على)\s+/, '').trim();
+    return rest;
+  }
+  if (/^(صورة|صوره|رسمة|رسمه)\b/i.test(t)) return t.replace(/^(صورة|صوره|رسمة|رسمه)\s*/, '').trim();
+  return '';
+}
+
+let cachedMe = null;
+async function getMe(env) {
+  if (!cachedMe) {
+    const d = await j(`${TELE}${env.BOT_TOKEN}/getMe`);
+    cachedMe = (d && d.result) ? d.result : null;
+  }
+  return cachedMe;
+}
+
+const GAME_URL = 'https://chatx-bot.mofarag.workers.dev/game';
+const GAME_HTML = '<!doctype html>\n<html lang="ar" dir="rtl"><head>\n<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>لعبة الذاكرة — Chat X</title>\n<style>\n:root{--bg:#0f1020;--card:#1b1d35;--acc:#7c5cff;--ok:#22c55e}\n*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}\nbody{margin:0;font-family:system-ui,"Segoe UI",Tahoma,sans-serif;background:radial-gradient(circle at 30% 0%,#241a4d,#0f1020 60%);color:#fff;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px}\nh1{font-size:20px;margin:0 0 4px}\n.sub{opacity:.7;font-size:13px;margin-bottom:14px}\n.bar{display:flex;gap:14px;font-size:14px;margin-bottom:12px;background:#ffffff12;padding:8px 14px;border-radius:999px}\n.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;width:min(94vw,420px)}\n.tile{aspect-ratio:1;border-radius:14px;background:linear-gradient(145deg,#2a2c50,#1b1d35);display:flex;align-items:center;justify-content:center;font-size:26px;cursor:pointer;transition:transform .18s,background .18s;user-select:none}\n.tile.flip{background:linear-gradient(145deg,#7c5cff,#4b2fd6);transform:rotateY(0)}\n.tile.done{background:linear-gradient(145deg,#14532d,#22c55e);opacity:.85}\n.tile:active{transform:scale(.96)}\n.win{margin-top:16px;font-size:17px;color:var(--ok);font-weight:700}\nbutton{margin-top:14px;background:var(--acc);color:#fff;border:0;padding:11px 22px;border-radius:999px;font-size:15px;font-weight:600}\nfooter{margin-top:18px;font-size:12px;opacity:.5}\na{color:#a99bff}\n</style></head><body>\n<h1>🧠 لعبة الذاكرة</h1>\n<div class="sub">اقلّب الكروت ولاقي كل زوج متشابه</div>\n<div class="bar"><span>الحركات: <b id="mv">0</b></span><span>الوقت: <b id="tm">0</b>ث</span><span>أزواج: <b id="pr">0</b>/8</span></div>\n<div class="grid" id="g"></div>\n<div class="win" id="w"></div>\n<button id="r" onclick="init()">لعبة جديدة</button>\n<footer>Chat X — تطوير محمد فرج · <a href="https://chatx-mofarag.pages.dev">النسخة الويب</a></footer>\n<script>\nconst E=["🐱","🚀","🌙","🍉","🎧","⚽","🌵","🔥"];\nlet first=null,lock=false,moves=0,pairs=0,t0=0,timer=null;\nconst g=document.getElementById("g");\nfunction init(){\n  clearInterval(timer);first=null;lock=false;moves=0;pairs=0;t0=Date.now();\n  document.getElementById("mv").textContent=0;document.getElementById("pr").textContent=0;\n  document.getElementById("w").textContent="";\n  const d=[...E,...E].sort(()=>Math.random()-.5);\n  g.innerHTML=d.map((e,i)=>`<div class="tile" data-i="${i}" data-e="${e}"></div>`).join("");\n  timer=setInterval(()=>{document.getElementById("tm").textContent=Math.floor((Date.now()-t0)/1000)},500);\n  document.getElementById("tm").textContent=0;\n}\ng.addEventListener("click",ev=>{\n  const el=ev.target.closest(".tile"); if(!el||lock||el.classList.contains("flip")||el.classList.contains("done"))return;\n  el.classList.add("flip");el.textContent=el.dataset.e;\n  if(!first){first=el;return}\n  moves++;document.getElementById("mv").textContent=moves;\n  if(first.dataset.e===el.dataset.e){\n    first.classList.add("done");el.classList.add("done");first=null;pairs++;\n    document.getElementById("pr").textContent=pairs;\n    if(pairs===8){clearInterval(timer);const s=Math.floor((Date.now()-t0)/1000);\n      document.getElementById("w").textContent=`🎉 خلصتها في ${moves} حركة و ${s} ثانية!`;}\n  }else{\n    lock=true;const a=first,b=el;first=null;\n    setTimeout(()=>{a.classList.remove("flip");b.classList.remove("flip");a.textContent="";b.textContent="";lock=false},700);\n  }\n});\ninit();\n</script></body></html>\n';
+
+let DRY = false;
+const DRYLOG = [];
+
+async function tg(env, method, body) {
+  if (DRY) { DRYLOG.push({ kind: 'api', method: method, body: JSON.stringify(body).slice(0, 200) }); return { ok: true, dry: true }; }
+  try {
+    const r = await fetch(`${TELE}${env.BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const d = await r.json();
+    return d && d.result;
+  } catch (e) { return null; }
+}
+async function kvGet(env, k, def) {
+  try { const v = await env.LOG.get(k); return v === null ? def : JSON.parse(v); } catch (e) { return def; }
+}
+async function kvPut(env, k, v, ttl) {
+  try { await env.LOG.put(k, JSON.stringify(v), ttl ? { expirationTtl: ttl } : undefined); } catch (e) {}
+}
+async function isAdmin(env, chatId, userId) {
+  const m = await tg(env, 'getChatMember', { chat_id: chatId, user_id: userId });
+  if (DRY) return true;
+  return !!m && (m.status === 'creator' || m.status === 'administrator');
+}
+function targetUser(msg, text) {
+  if (msg.reply_to_message && msg.reply_to_message.from) return { id: msg.reply_to_message.from.id, name: msg.reply_to_message.from.first_name || '' };
+  const ent = (msg.entities || []).find(x => x.type === 'text_mention');
+  if (ent) return { id: ent.user.id, name: ent.user.first_name || '' };
+  return null;
+}
+const CMD = {
+  mute: /(اكتم|أكتم|كتم|اسكت|أسكت|امنعه من الكتابة|منع الكتابة)/,
+  ban: /(اطرد|أطرد|طرد|شيله|احظر|أحظر|حظره)/,
+  unban: /(فك الحظر|أرجع|ارجعه|الغاء الحظر)/,
+  warn: /(حذر|أنذر|انذار|إنذار|تحذير)/,
+  rulesShow: /^(القوانين|قوانين|قانون الجروب|القواعد)\s*$/,
+  rulesSet: /^(القوانين|القانون|القواعد)\s*[:：]\s*([\s\S]+)/,
+  welcomeSet: /^(الترحيب|رسالة الترحيب|الترحيب للاعضاء|ترحيب)\s*[:：]\s*([\s\S]+)/,
+  stats: /(الاحصائيات|إحصائيات|احصائيات|كام رسالة|عدد الرسائل|احصائية)/,
+  help: /^(الأوامر|الاوامر|أوامر|اوامر|ساعدني|مساعدة|help)\s*$/,
+  video: /(اعمل|أعمل|اصنع|ولّد|ولد|انشئ|أنشئ)\s*(فيديو|فلم|مقطع)/
+};
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (request.method !== 'POST') return new Response('Chat X bot is running.', { status: 200 });
+    if (request.method !== 'POST') {
+      const k = url.searchParams.get('k') || '';
+      if (url.pathname === '/game') {
+        return new Response(GAME_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=3600' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('sim')) {
+        DRY = true; DRYLOG.length = 0;
+        let u = null;
+        try { u = JSON.parse(url.searchParams.get('u')); } catch (e) {}
+        if (!u) return new Response('bad update', { status: 400 });
+        const t0 = Date.now();
+        try { await handleUpdate(u, env); } catch (e) { DRYLOG.push({ kind: 'error', e: String(e && e.message || e).slice(0, 200) }); }
+        return new Response(JSON.stringify({ ms: Date.now() - t0, actions: DRYLOG }), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('imgsave')) {
+        const blob = await genImage(env, url.searchParams.get('imgsave'), url.searchParams.get('mm'));
+        if (!blob) return new Response('gen failed', { status: 500 });
+        return new Response(blob, { headers: { 'content-type': 'image/jpeg' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('log')) {
+        const out = [];
+        if (env.LOG) {
+          const l = await env.LOG.list({ limit: 30 });
+          const keys = (l.keys || []).map(x => x.name).sort().reverse().slice(0, 20);
+          for (const kk of keys) { const v = await env.LOG.get(kk); if (v) out.push(JSON.parse(v)); }
+        }
+        return new Response(JSON.stringify({ has_kv: !!env.LOG, entries: out }), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('img')) {
+        const pr = url.searchParams.get('img');
+        const t0 = Date.now();
+        let out = { prompt: pr, ms: 0 };
+        try {
+          const r = await env.AI.run('@cf/black-forest-labs/flux-1-schnell', { prompt: pr, steps: 4 });
+          out.ms = Date.now() - t0;
+          out.type = typeof r;
+          out.keys = r && typeof r === 'object' ? Object.keys(r) : null;
+          const b64 = r && (r.image || (r.result && r.result.image));
+          out.bytes = b64 ? String(b64).length : 0;
+          out.head = b64 ? String(b64).slice(0, 40) : JSON.stringify(r).slice(0, 200);
+        } catch (e) { out.ms = Date.now() - t0; out.err = String(e && e.message || e).slice(0, 300); }
+        return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('diag')) {
+        const out = { hasAI: !!env.AI, hasToken: !!env.BOT_TOKEN, secret: !!env.WEBHOOK_SECRET };
+        if (env.AI) {
+          const mdl = url.searchParams.get('m') || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+          try {
+            const r = await env.AI.run(mdl, { messages: [{ role: 'user', content: 'قل: تمام' }], max_tokens: 20 });
+            out.model = mdl; out.ai = JSON.stringify(r).slice(0, 300);
+          } catch (e) { out.model = mdl; out.aiErr = String(e && e.message || e).slice(0, 300); }
+        }
+        return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('ask')) {
+        const q = url.searchParams.get('ask');
+        const t0 = Date.now();
+        const r = await answerFor(q, env);
+        return new Response(JSON.stringify({
+          q, ms: Date.now() - t0, chars: (r.text || '').length,
+          answer: r.text,
+          sources: (r.srcs || []).slice(0, 5).map(x => ({ site: x.site, title: x.title, url: x.url }))
+        }), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET) {
+        const me = await getMe(env);
+        const hookUrl = url.origin + '/?s=' + encodeURIComponent(env.WEBHOOK_SECRET);
+        const hook = await j(`${TELE}${env.BOT_TOKEN}/setWebhook?url=${encodeURIComponent(hookUrl)}&drop_pending_updates=false`);
+        const info = await j(`${TELE}${env.BOT_TOKEN}/getWebhookInfo`);
+        return new Response(JSON.stringify({
+          bot: me ? { id: me.id, username: me.username, name: me.first_name } : null,
+          webhook_ok: !!(hook && hook.ok),
+          webhook_desc: (hook && hook.description) || null,
+          webhook_info: info && info.result ? { url: info.result.url, pending: info.result.pending_update_count, last_error: info.result.last_error_message || null } : null
+        }), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
+      return new Response('Chat X bot is running.', { status: 200 });
+    }
     if (env.WEBHOOK_SECRET && url.searchParams.get('s') !== env.WEBHOOK_SECRET) return new Response('forbidden', { status: 403 });
     let upd;
     try { upd = await request.json(); } catch (e) { return new Response('ok'); }
-    const msg = upd.message || upd.edited_message;
-    if (!msg || !msg.text) return new Response('ok');
-
-    const chatId = msg.chat.id;
-    const text = msg.text.trim();
-    const isPrivate = msg.chat.type === 'private';
-    const me = (env.BOT_USERNAME || '').toLowerCase();
-    const mentioned = me && text.toLowerCase().indexOf('@' + me) >= 0;
-    const isReplyToBot = msg.reply_to_message && msg.reply_to_message.from && msg.reply_to_message.from.is_bot;
-
-    try {
-      if (text.indexOf('/start') === 0) {
-        await send(env, chatId, 'أهلاً 👋 أنا <b>Chat X</b> — بجاوب من مصادر مفتوحة (ويكيبيديا، أبحاث، البنك الدولي، GOV.UK، وبحث ويب) وبنسب كل رقم لمصدره.\n\nابعت سؤالك على طول.\n/mصادر — المصادر اللي بستخدمها\n/عن — عن التطبيق', msg.message_id);
-        return new Response('ok');
-      }
-      if (text.indexOf('/مصادر') === 0 || text.indexOf('/sources') === 0) {
-        await send(env, chatId, '<b>المصادر المفتوحة اللي بستخدمها:</b>\n• ويكيبيديا وويكيميديا (عربي/إنجليزي)\n• OpenAlex وCrossref (أبحاث)\n• PubMed وDOAJ (طب ودوريات مفتوحة)\n• World Bank (أرقام رسمية)\n• GOV.UK (مصادر حكومية)\n• Open Library (كتب)\n• بحث ويب (FreeSerp)\n\nكل حاجة مجانية وبدون مفاتيح مدفوعة.', msg.message_id);
-        return new Response('ok');
-      }
-      if (text.indexOf('/عن') === 0 || text.indexOf('/about') === 0) {
-        await send(env, chatId, '<b>Chat X</b> — تطوير محمد فرج (Mohamed Farag).\nنسخة ويب: https://chatx-mofarag.pages.dev\nالكود: https://github.com/mohamed99900-spec/chatx', msg.message_id);
-        return new Response('ok');
-      }
-      if (!isPrivate && !mentioned && !isReplyToBot) return new Response('ok');
-
-      const q = text.replace(new RegExp('@' + (me || 'x'), 'ig'), '').trim();
-      if (!q) return new Response('ok');
-      const { text: ans } = await answerFor(q, env);
-      await send(env, chatId, esc(ans), msg.message_id);
-    } catch (e) {
-      await send(env, chatId, 'حصلت مشكلة مؤقتة، جرّب تاني.', msg.message_id);
-    }
+    try { await handleUpdate(upd, env); } catch (e) {}
     return new Response('ok');
   }
 };
+
+
+async function handleUpdate(upd, env) {
+  const msg = upd.message || upd.edited_message;
+  if (!msg) return;
+
+  const chatId = msg.chat.id;
+  const isGroup = msg.chat.type === 'group' || msg.chat.type === 'supergroup';
+  const meInfo = await getMe(env);
+  const me = (env.BOT_USERNAME || (meInfo && meInfo.username) || '').toLowerCase();
+
+  // stats counter
+  if (isGroup) {
+    const st = await kvGet(env, 'st:' + chatId, { msgs: 0, since: Date.now() });
+    st.msgs = (st.msgs || 0) + 1;
+    await kvPut(env, 'st:' + chatId, st);
+  }
+
+  // new members -> welcome
+  if (msg.new_chat_members && msg.new_chat_members.length) {
+    const w = await kvGet(env, 'wel:' + chatId, null);
+    const rules = await kvGet(env, 'rules:' + chatId, null);
+    for (const u of msg.new_chat_members) {
+      if (u.is_bot) continue;
+      const name = u.first_name || u.username || 'صديقنا';
+      let t = w ? String(w).replace(/\{name\}/g, name) : `أهلاً بيك يا <b>${esc(name)}</b> في الجروب 👋\nابعت أي سؤال وأنا برد عليك بمصادر مفتوحة.`;
+      if (rules) t += '\n\n<b>القوانين:</b>\n' + esc(String(rules).slice(0, 800));
+      await send(env, chatId, t, null);
+    }
+    return;
+  }
+
+  if (!msg.text) return;
+  const text = msg.text.trim();
+  const isPrivate = msg.chat.type === 'private';
+  const mentioned = me && text.toLowerCase().indexOf('@' + me) >= 0;
+  const isReplyToBot = msg.reply_to_message && msg.reply_to_message.from && msg.reply_to_message.from.is_bot;
+  const fromId = msg.from ? msg.from.id : null;
+
+  // anti-spam in groups
+  if (isGroup && fromId && !mentioned) {
+    const admin = await isAdmin(env, chatId, fromId);
+    const links = (text.match(/https?:\/\//g) || []).length;
+    const fwd = msg.forward_origin || msg.forward_from_chat;
+    if (!admin && (links >= 3 || (fwd && links >= 1))) {
+      await tg(env, 'deleteMessage', { chat_id: chatId, message_id: msg.message_id });
+      await send(env, chatId, `⚠️ ${esc(msg.from.first_name || '')} الرسالة دي فيها لينكات كتير، اتمسحت.`, null);
+      return;
+    }
+  }
+
+  // rules set / welcome set (admins)
+  let m;
+  if ((m = text.match(CMD.rulesSet))) {
+    if (isGroup && fromId && !(await isAdmin(env, chatId, fromId))) { await send(env, chatId, 'الأمر ده للمشرفين بس.', msg.message_id); return; }
+    await kvPut(env, 'rules:' + chatId, m[2].trim());
+    await send(env, chatId, '✅ القوانين اتحفظت. أي عضو جديد هيشوفها.', msg.message_id);
+    return;
+  }
+  if ((m = text.match(CMD.welcomeSet))) {
+    if (isGroup && fromId && !(await isAdmin(env, chatId, fromId))) { await send(env, chatId, 'الأمر ده للمشرفين بس.', msg.message_id); return; }
+    await kvPut(env, 'wel:' + chatId, m[2].trim());
+    await send(env, chatId, '✅ رسالة الترحيب اتحفظت. استخدم {name} مكان اسم العضو.', msg.message_id);
+    return;
+  }
+  if (CMD.rulesShow.test(text)) {
+    const rules = await kvGet(env, 'rules:' + chatId, null);
+    await send(env, chatId, rules ? '<b>قوانين الجروب:</b>\n' + esc(String(rules)) : 'مفيش قوانين متسجلة. اكتب: القوانين: <نص القوانين>', msg.message_id);
+    return;
+  }
+  if (CMD.stats.test(text)) {
+    const st = await kvGet(env, 'st:' + chatId, { msgs: 0, since: Date.now() });
+    const days = Math.max(1, Math.round((Date.now() - (st.since || Date.now())) / 86400000));
+    await send(env, chatId, `<b>إحصائيات الجروب</b>\n• رسائل متسجلة: ${st.msgs || 0}\n• من بداية: ${days} يوم`, msg.message_id);
+    return;
+  }
+
+  // moderation: mute / ban / unban / warn
+  const mod = CMD.mute.test(text) ? 'mute' : CMD.ban.test(text) ? 'ban' : CMD.unban.test(text) ? 'unban' : CMD.warn.test(text) ? 'warn' : null;
+  if (mod && isGroup) {
+    if (fromId && !(await isAdmin(env, chatId, fromId))) { await send(env, chatId, 'الأمر ده للمشرفين بس.', msg.message_id); return; }
+    const tgt = targetUser(msg, text);
+    if (!tgt || !tgt.id) { await send(env, chatId, 'اعمل ريبلاي على رسالة الشخص، أو منشنه بالطريقة اللي بتديني يوزر آي دي.', msg.message_id); return; }
+    if (mod === 'mute') {
+      await tg(env, 'restrictChatMember', { chat_id: chatId, user_id: tgt.id, permissions: { can_send_messages: false }, until_date: Math.floor(Date.now() / 1000) + 3600 });
+      await send(env, chatId, `🔇 ${esc(tgt.name || 'العضو')} اتكتم لمدة ساعة.`, msg.message_id);
+    } else if (mod === 'ban') {
+      await tg(env, 'banChatMember', { chat_id: chatId, user_id: tgt.id });
+      await send(env, chatId, `🚫 ${esc(tgt.name || 'العضو')} اتحظر من الجروب.`, msg.message_id);
+    } else if (mod === 'unban') {
+      await tg(env, 'unbanChatMember', { chat_id: chatId, user_id: tgt.id, only_if_banned: true });
+      await send(env, chatId, `✅ ${esc(tgt.name || 'العضو')} رجع للجروب.`, msg.message_id);
+    } else {
+      const k = 'warn:' + chatId + ':' + tgt.id;
+      const w = await kvGet(env, k, { n: 0 });
+      w.n = (w.n || 0) + 1;
+      await kvPut(env, k, w);
+      if (w.n >= 3) {
+        await tg(env, 'restrictChatMember', { chat_id: chatId, user_id: tgt.id, permissions: { can_send_messages: false }, until_date: Math.floor(Date.now() / 1000) + 3600 });
+        await kvPut(env, k, { n: 0 });
+        await send(env, chatId, `⚠️ ${esc(tgt.name || 'العضو')} وصل ٣ تحذيرات واتكتم ساعة.`, msg.message_id);
+      } else {
+        await send(env, chatId, `⚠️ تحذير ${w.n}/3 لـ ${esc(tgt.name || 'العضو')}.`, msg.message_id);
+      }
+    }
+    return;
+  }
+
+  // help
+  if (CMD.help.test(text)) {
+    await send(env, chatId, '<b>اللي أقدر أعمله</b>\n• أي سؤال: اكتبه عادي وأنا برد بمصادر وأرقام منسوبة.\n• صورة: «اعمل صورة قطة على كتاب» أو /صورة.\n• في الجروبات: «القوانين»، «القوانين: ...»، «الترحيب: ...»، «اكتم» (ريبلاي)، «اطرد»، «حذر»، «الاحصائيات».\n• /مصادر و/عن.', msg.message_id);
+    return;
+  }
+
+  // slash commands
+  if (text.indexOf('/start') === 0) {
+    await send(env, chatId, 'أهلاً 👋 أنا <b>Chat X</b> — بجاوب من مصادر مفتوحة وبنسب كل رقم لمصدره.\n\nابعت سؤالك على طول.\nلصورة: اكتب «اعمل صورة ...».\nللمصادر: اكتب «مصادر».\nللتعريف: اكتب «عن التطبيق».', msg.message_id);
+    return;
+  }
+  if (text.indexOf('/مصادر') === 0 || text.indexOf('/sources') === 0 || /^مصادر\s*$/.test(text) || /^المصادر\s*$/.test(text)) {
+    await send(env, chatId, '<b>المصادر المفتوحة اللي بستخدمها:</b>\n• ويكيبيديا وويكيميديا\n• OpenAlex وCrossref (أبحاث)\n• PubMed وDOAJ\n• World Bank (أرقام رسمية)\n• GOV.UK\n• Open Library\n• بحث ويب\n\nكلها مجانية بدون مفاتيح مدفوعة.', msg.message_id);
+    return;
+  }
+  if (text.indexOf('/عن') === 0 || text.indexOf('/about') === 0 || /^عن التطبيق\s*$/.test(text) || /^عن البوت\s*$/.test(text)) {
+    await send(env, chatId, '<b>Chat X</b> — تطوير محمد فرج (Mohamed Farag).\nنسخة ويب: https://chatx-mofarag.pages.dev\nالكود: https://github.com/mohamed99900-spec/chatx-bot', msg.message_id);
+    return;
+  }
+
+  if (!isPrivate && !mentioned && !isReplyToBot) return;
+
+  const q = text.replace(new RegExp('@' + (me || 'x'), 'ig'), '').trim();
+  if (!q) return;
+
+  // capability questions first (never let the model deny real features)
+  if (ASK_CAPS.test(q)) {
+    await send(env, chatId, '<b>أنا Chat X — اللي بعمله:</b>\n• أجاوب على أي سؤال بالعربي من مصادر مفتوحة، وكل رقم بنسبه لمصدره بالاسم.\n• <b>أعمل صور</b> — اكتب: «اعمل صورة قطة على كتاب».\n• ألعاب مصغرة في المتصفح — اكتب: «عايز ألعب لعبة».\n• في الجروبات: ترحيب، قوانين، كتم، طرد، تحذيرات، إحصائيات، ومسح السبام.\n• مصادر: ويكيبيديا، أبحاث (OpenAlex/Crossref/PubMed)، البنك الدولي، GOV.UK، Open Library، وبحث ويب.', msg.message_id);
+    return;
+  }
+  if (ASK_IMG.test(q)) {
+    await send(env, chatId, 'أيوه، <b>بعمل صور</b> 🎨\nابعت الوصف على طول، مثال: «اعمل صورة قطة صغيرة قاعدة على كومة كتب، رسم دافئ».', msg.message_id);
+    return;
+  }
+
+  // image intent
+  if (text.indexOf('/صورة') === 0 || text.indexOf('/image') === 0) {
+    const pr = text.replace(/^\/(صورة|image)\s*/, '').trim();
+    if (!pr) { await send(env, chatId, 'اكتب وصف الصورة بعد الأمر، مثال: /صورة قطة على كتاب', msg.message_id); return; }
+    const blob = await genImage(env, pr);
+    if (blob) await sendPhoto(env, chatId, blob, '🎨 ' + pr + '\n— Chat X (محمد فرج)', msg.message_id);
+    else await send(env, chatId, 'مش قادر أولّد الصورة دلوقتي، جرّب تاني.', msg.message_id);
+    return;
+  }
+  const ip = imagePrompt(q);
+  if (ip && ip.length > 1) {
+    const blob = await genImage(env, ip);
+    if (blob) { await sendPhoto(env, chatId, blob, '🎨 ' + ip.slice(0, 200) + '\n— Chat X (محمد فرج)', msg.message_id); return; }
+  }
+  if (/(العاب|ألعاب|لعبة|العب|نلعب)/.test(q) && q.length < 60) {
+    await send(env, chatId, '🎮 <b>لعبة الذاكرة</b> — افتح اللينك والعب على طول (شغالة على الموبايل):\n' + GAME_URL, msg.message_id);
+    return;
+  }
+  if (CMD.video.test(q)) {
+    await send(env, chatId, 'توليد الفيديو محتاج خدمة مدفوعة، ومحمد مش بيدفع. اللي أقدر أعمله دلوقتي: صورة عالية الجودة + وصف مشاهد للفيديو. تحب أعمل الصورة؟', msg.message_id);
+    return;
+  }
+
+  const t0 = Date.now();
+  const { text: ans } = await answerFor(q, env);
+  const ok = await send(env, chatId, esc(ans), msg.message_id);
+  await logEvent(env, { at: new Date().toISOString(), chat_id: chatId, chat_type: msg.chat.type, text: q.slice(0, 120), ans_chars: (ans || '').length, ms: Date.now() - t0, sent: ok, attributed: (ans || '').indexOf('📌') >= 0 });
+}

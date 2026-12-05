@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ar" dir="rtl"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>لعبة الذاكرة — Chat X</title>
+<style>
+:root{--bg:#0f1020;--card:#1b1d35;--acc:#7c5cff;--ok:#22c55e}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,"Segoe UI",Tahoma,sans-serif;background:radial-gradient(circle at 30% 0%,#241a4d,#0f1020 60%);color:#fff;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px}
+h1{font-size:20px;margin:0 0 4px}
+.sub{opacity:.7;font-size:13px;margin-bottom:14px}
+.bar{display:flex;gap:14px;font-size:14px;margin-bottom:12px;background:#ffffff12;padding:8px 14px;border-radius:999px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;width:min(94vw,420px)}
+.tile{aspect-ratio:1;border-radius:14px;background:linear-gradient(145deg,#2a2c50,#1b1d35);display:flex;align-items:center;justify-content:center;font-size:26px;cursor:pointer;transition:transform .18s,background .18s;user-select:none}
+.tile.flip{background:linear-gradient(145deg,#7c5cff,#4b2fd6);transform:rotateY(0)}
+.tile.done{background:linear-gradient(145deg,#14532d,#22c55e);opacity:.85}
+.tile:active{transform:scale(.96)}
+.win{margin-top:16px;font-size:17px;color:var(--ok);font-weight:700}
+button{margin-top:14px;background:var(--acc);color:#fff;border:0;padding:11px 22px;border-radius:999px;font-size:15px;font-weight:600}
+footer{margin-top:18px;font-size:12px;opacity:.5}
+a{color:#a99bff}
+</style></head><body>
+<h1>🧠 لعبة الذاكرة</h1>
+<div class="sub">اقلّب الكروت ولاقي كل زوج متشابه</div>
+<div class="bar"><span>الحركات: <b id="mv">0</b></span><span>الوقت: <b id="tm">0</b>ث</span><span>أزواج: <b id="pr">0</b>/8</span></div>
+<div class="grid" id="g"></div>
+<div class="win" id="w"></div>
+<button id="r" onclick="init()">لعبة جديدة</button>
+<footer>Chat X — تطوير محمد فرج · <a href="https://chatx-mofarag.pages.dev">النسخة الويب</a></footer>
+<script>
+const E=["🐱","🚀","🌙","🍉","🎧","⚽","🌵","🔥"];
+let first=null,lock=false,moves=0,pairs=0,t0=0,timer=null;
+const g=document.getElementById("g");
+function init(){
+  clearInterval(timer);first=null;lock=false;moves=0;pairs=0;t0=Date.now();
+  document.getElementById("mv").textContent=0;document.getElementById("pr").textContent=0;
+  document.getElementById("w").textContent="";
+  const d=[...E,...E].sort(()=>Math.random()-.5);
+  g.innerHTML=d.map((e,i)=>`<div class="tile" data-i="${i}" data-e="${e}"></div>`).join("");
+  timer=setInterval(()=>{document.getElementById("tm").textContent=Math.floor((Date.now()-t0)/1000)},500);
+  document.getElementById("tm").textContent=0;
+}
+g.addEventListener("click",ev=>{
+  const el=ev.target.closest(".tile"); if(!el||lock||el.classList.contains("flip")||el.classList.contains("done"))return;
+  el.classList.add("flip");el.textContent=el.dataset.e;
+  if(!first){first=el;return}
+  moves++;document.getElementById("mv").textContent=moves;
+  if(first.dataset.e===el.dataset.e){
+    first.classList.add("done");el.classList.add("done");first=null;pairs++;
+    document.getElementById("pr").textContent=pairs;
+    if(pairs===8){clearInterval(timer);const s=Math.floor((Date.now()-t0)/1000);
+      document.getElementById("w").textContent=`🎉 خلصتها في ${moves} حركة و ${s} ثانية!`;}
+  }else{
+    lock=true;const a=first,b=el;first=null;
+    setTimeout(()=>{a.classList.remove("flip");b.classList.remove("flip");a.textContent="";b.textContent="";lock=false},700);
+  }
+});
+init();
+</script></body></html>
