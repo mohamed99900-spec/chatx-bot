@@ -275,6 +275,18 @@ async function ask(env, sys, user) {
       } catch (e) {}
     }
   }
+  // 2) Groq (free tier, key from the vault) — automatic fallback when Workers AI quota is out
+  if (env && env.GROQ_API_KEY) {
+    for (const gm of ['llama-3.3-70b-versatile', 'openai/gpt-oss-20b', 'meta-llama/llama-4-scout-17b-16e-instruct']) {
+      const g = await j('https://api.groq.com/openai/v1/chat/completions', 30000, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + env.GROQ_API_KEY },
+        body: JSON.stringify({ model: gm, temperature: 0.3, max_tokens: 1400, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] })
+      });
+      const gt = aiText(g).trim();
+      if (gt.length > 5) return gt;
+    }
+  }
   const d = await j('https://api.apiaifree.com/v1/chat/completions', 40000, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'gpt-4o-mini', stream: false, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] })
