@@ -287,19 +287,7 @@ function aiText(r) {
 let LAST = { src: '', err: '' };
 async function ask(env, sys, user) {
   LAST = { src: '', err: '' };
-  if (env && env.AI) {
-    for (const m of AI_MODELS) {
-      try {
-        const r = await env.AI.run(m, {
-          messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
-          max_tokens: 1400
-        });
-        const t = aiText(r).trim();
-        if (t.length > 5) { LAST.src = 'cf:' + m; return t; }
-      } catch (e) {}
-    }
-  }
-  // 2) Groq (free tier, key from the vault) — automatic fallback when Workers AI quota is out
+  // 1) Groq (free tier, key from the vault) — text first, so the Workers AI daily neurons stay for images
   if (env && env.GROQ_API_KEY) {
     const gh = { 'content-type': 'application/json', authorization: 'Bearer ' + env.GROQ_API_KEY };
     const gcall = async (gm, sysTxt, maxTok) => {
@@ -316,6 +304,19 @@ async function ask(env, sys, user) {
     for (const gm of ['llama-3.1-8b-instant', 'openai/gpt-oss-20b']) {
       const gt = await gcall(gm, compact, 900);
       if (gt.length > 5) { LAST.src = 'groq-compact:' + gm; return gt; }
+    }
+  }
+  // 2) Workers AI (free tier; its 10k daily neurons are reserved for image generation)
+  if (env && env.AI) {
+    for (const m of AI_MODELS) {
+      try {
+        const r = await env.AI.run(m, {
+          messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
+          max_tokens: 1400
+        });
+        const t = aiText(r).trim();
+        if (t.length > 5) { LAST.src = 'cf:' + m; return t; }
+      } catch (e) {}
     }
   }
   const d = await j('https://api.apiaifree.com/v1/chat/completions', 40000, {
@@ -430,6 +431,53 @@ async function genImage(env, prompt, model) {
       const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
       return new Blob([bin], { type: 'image/jpeg' });
     } catch (e) {}
+  }
+  // free keyless fallback #1: Hugging Face Spaces (gradio API), same spaces the web app uses
+  try {
+    const H = 'https://black-forest-labs-flux-1-schnell.hf.space';
+    const ep = 'infer';
+    const c = new AbortController(); const t = setTimeout(() => c.abort(), 60000);
+    try {
+      const cr = await fetch(H + '/gradio_api/call/' + ep, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data: [String(prompt).slice(0, 480), Math.floor(Math.random() * 1e6), true, 1024, 1024, 4] }),
+        signal: c.signal
+      });
+      if (cr.ok) {
+        const cj = await cr.json();
+        if (cj && cj.event_id) {
+          const sr = await fetch(H + '/gradio_api/call/' + ep + '/' + cj.event_id, { signal: c.signal });
+          if (sr.ok) {
+            const raw = await sr.text();
+            const lines = raw.split('\n').filter(x => x.indexOf('data:') === 0).map(x => x.slice(5).trim());
+            const last = lines[lines.length - 1] || '';
+            let obj = null;
+            try { obj = JSON.parse(last); } catch (e) {}
+            const findUrl = o => { if (!o || typeof o !== 'object') return ''; if (typeof o.url === 'string' && /^https?:/.test(o.url)) return o.url; for (const k in o) { const r = findUrl(o[k]); if (r) return r; } return ''; };
+            const url = findUrl(obj);
+            if (url) {
+              const ir = await fetch(url, { signal: c.signal });
+              if (ir.ok) { const b = await ir.blob(); if (b.size > 8000) return b; }
+            }
+          }
+        }
+      }
+    } finally { clearTimeout(t); }
+  } catch (e) {}
+  // free keyless fallback #2: Pollinations (only when it answers with a real image)
+  const p2 = encodeURIComponent(String(prompt).slice(0, 480));
+  for (let i = 0; i < 4; i++) {
+    const mdl = i < 2 ? 'flux' : 'turbo';
+    const u = 'https://image.pollinations.ai/prompt/' + p2 + '?model=' + mdl + '&width=1024&height=1024&nologo=true&seed=' + Math.floor(Math.random() * 1e6);
+    const c = new AbortController(); const t = setTimeout(() => c.abort(), 25000);
+    try {
+      const r = await fetch(u, { signal: c.signal, headers: { 'accept': 'image/*' } });
+      const ct = r.headers.get('content-type') || '';
+      if (r.ok && /^image\//.test(ct)) {
+        const b = await r.blob();
+        if (b.size > 8000) return b;
+      }
+    } catch (e) {} finally { clearTimeout(t); }
   }
   return null;
 }
@@ -695,6 +743,20 @@ export default {
         out.apiaifree = String(await txt('https://api.apiaifree.com/v1/chat/completions', 30000, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-4o-mini', stream: false, messages: [{ role: 'user', content: q }] }) })).slice(0, 160);
         out.pollget = String(await txt('https://text.pollinations.ai/' + encodeURIComponent(q) + '?model=openai', 30000)).slice(0, 160);
         out.ms = Date.now() - t0;
+        return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('ptest')) {
+        const pr = url.searchParams.get('ptest') || 'a small brown kitten on a pile of books';
+        const out = {};
+        for (const mdl of ['flux', 'turbo']) {
+          const u = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(pr) + '?model=' + mdl + '&width=768&height=768&nologo=true&seed=7';
+          const c = new AbortController(); const t = setTimeout(() => c.abort(), 30000);
+          try {
+            const r = await fetch(u, { signal: c.signal, headers: { accept: 'image/*' } });
+            const b = await r.arrayBuffer();
+            out[mdl] = { status: r.status, ct: r.headers.get('content-type'), bytes: b.byteLength };
+          } catch (e) { out[mdl] = { err: String(e && e.message || e).slice(0, 120) }; } finally { clearTimeout(t); }
+        }
         return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
       }
       if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('plan')) {
