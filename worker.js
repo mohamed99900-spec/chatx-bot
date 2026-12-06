@@ -380,7 +380,7 @@ async function answerFor(q, env, chatId) {
   const srcs = (enq || exact.length) ? mergeSrcs(exact.concat(enS, arS), 10, 7000) : arS;
   const hist = await histGet(env, chatId);
   const histTxt = hist.length ? '\n\nCONVERSATION SO FAR (use it: keep context, pronouns and preferences):\n' + hist.map(h => 'User: ' + h.q + '\nYou: ' + h.a).join('\n') : '';
-  const sys = 'You are Chat X, a smart assistant developed by Mohamed Farag (محمد فرج). You CAN generate images (the user just writes a description), answer with open sources, send a mini game link, and manage Telegram groups. Never say you cannot make images. If the question is in Arabic, the ENTIRE answer must be in Egyptian Arabic, with no English sentences. Otherwise reply in their language. Be direct and useful, no greeting unless asked. Never mention other models or companies. Never invent: if the sources do not contain the answer, say plainly that you could not find it and suggest how to narrow the question. Any number, statistic, date or price must be attributed next to it with its source name and year; if sources disagree, give the range and say who says what.'
+  const sys = 'You are Chat X, a smart assistant developed by Mohamed Farag (محمد فرج). You CAN generate images (the user just writes a description), answer with open sources, send a mini game link, and manage Telegram groups. Never say you cannot make images. If the question is in Arabic, the ENTIRE answer must be in Egyptian Arabic, with no English sentences. Otherwise reply in their language. Personality: you are Chat X, a warm, quick-witted friend from Egypt who happens to know a lot. Talk like a real person in Egyptian Arabic: short sentences, natural humor, a light joke when it fits, zero robotic filler. Never open with «بالتأكيد» or «سؤال رائع» and never repeat the question back; vary your openers. If the user jokes, joke back in one line then get to the point. If they ask for a joke, tell a real short Egyptian joke. If they are upset or the topic is serious, drop the jokes and be direct and kind. Understand first: silently work out what the user actually wants (the intent behind the words) and answer that; resolve pronouns and short follow-ups from the conversation. If a request is genuinely ambiguous in a way that changes the answer, ask one short question instead of guessing. Be direct and useful, no greeting unless asked. Never mention other models or companies. Never invent: if the sources do not contain the answer, say plainly that you could not find it and suggest how to narrow the question. Any number, statistic, date or price must be attributed next to it with its source name and year; if sources disagree, give the range and say who says what.'
     + ' Length rule: a simple factual question gets 1-3 sentences; a comparison, how-to or why question gets a structured answer with the key points. Never pad.' + ' Relevance: ignore any source that is clearly about a different thing (a film, song or person that happens to share words with the question). Use the source that best matches the question even if it only covers part of it, and answer from it. Sources may be in English; answer in Egyptian Arabic anyway.' + histTxt
     + (srcs.length ? '\n\nSOURCES (open licensed):\n' + srcs.map((x, i) => `[${i + 1}] ${x.title} (${x.site})\n${String(x.text).slice(0, 700)}`).join('\n\n')
       : '\n\nNO SOURCES were found. Do not guess; say you could not find reliable information.');
@@ -539,6 +539,63 @@ function targetUser(msg, text) {
   if (ent) return { id: ent.user.id, name: ent.user.first_name || '' };
   return null;
 }
+async function readUrl(raw) {
+  let url;
+  try { url = new URL(raw); } catch (e) { return null; }
+  if (!/^https?:$/.test(url.protocol)) return null;
+  const h = url.hostname;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || /^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(h)) return null;
+  const c = new AbortController(); const t = setTimeout(() => c.abort(), 12000);
+  try {
+    const r = await fetch(url.toString(), { signal: c.signal, redirect: 'follow', headers: {
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+      'accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+      'accept-language': 'ar,en;q=0.8'
+    } });
+    const ct = r.headers.get('content-type') || '';
+    if (!/text|html|xml|json/i.test(ct)) return { title: '', site: h, text: '', note: 'not a text page: ' + ct };
+    let body = (await r.text()).slice(0, 500000);
+    const title = ((body.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    const text = body
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/\s+/g, ' ').trim();
+    return { title: title, site: h.replace(/^www\./, ''), text: text.slice(0, 12000), words: text.split(/\s+/).length, status: r.status };
+  } catch (e) { return null; } finally { clearTimeout(t); }
+}
+
+async function ytSearch(q, n) {
+  n = n || 6;
+  const u = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(String(q || '').slice(0, 160)) + '&sp=EgIQAQ%253D%253D';
+  const html = await txt(u, 9000, { headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'accept-language': 'ar,en;q=0.8' } });
+  const out = []; const seen = new Set();
+  const re = /"videoRenderer":\{"videoId":"([\w-]{11})"/g;
+  let m;
+  while ((m = re.exec(html)) && out.length < n) {
+    const id = m[1];
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const chunk = html.slice(m.index, m.index + 5000);
+    const j = x => { try { return JSON.parse('"' + x + '"'); } catch (e) { return x; } };
+    const t = chunk.match(/"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
+    const c = chunk.match(/"ownerText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
+    const d = chunk.match(/"lengthText":\{[^}]*"simpleText":"([\d:]+)"/);
+    out.push({ id: id, title: t ? j(t[1]) : 'فيديو', channel: c ? j(c[1]) : '', dur: d ? d[1] : '' });
+  }
+  return out;
+}
+
+function videoTopic(q) {
+  const t = String(q || '');
+  if (!/(فيديو|فيديوهات|مقطع|مقاطع|يوتيوب|youtube|video|clip)/i.test(t)) return '';
+  if (/(اعمل|أعمل|اصنع|انشئ|أنشئ|ولّد|ولد|generate|create)/i.test(t)) return '';
+  if (!/(هات|جيب|شغل|وريني|اعرض|دور|فين|لاقي|ابحث|عايز|أريد|ممكن|فيه|عندك)/.test(t) && !/^(فيديو|video)/i.test(t.trim())) return '';
+  return t.replace(/(هاتلي|هات|جيبلي|جيب|شغل|وريني|اعرض|دور|فين|لاقي|ابحث|عايز|أريد|ممكن|فيه|عندك|فيديوهات|فيديو|مقاطع|مقطع|من|على|عن|يوتيوب|youtube|video|clip|لي|ليا)/gi, ' ').replace(/\s+/g, ' ').trim();
+}
+
 const CMD = {
   mute: /(اكتم|أكتم|كتم|اسكت|أسكت|امنعه من الكتابة|منع الكتابة)/,
   ban: /(اطرد|أطرد|طرد|شيله|احظر|أحظر|حظره)/,
@@ -557,6 +614,16 @@ export default {
     const url = new URL(request.url);
     if (request.method !== 'POST') {
       const k = url.searchParams.get('k') || '';
+      if (url.pathname === '/read') {
+        const u = url.searchParams.get('u') || '';
+        const pg = u ? await readUrl(u) : null;
+        return new Response(JSON.stringify(pg || { error: 'could not read this link' }), { headers: { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' } });
+      }
+      if (url.pathname === '/yt') {
+        const q = url.searchParams.get('q') || '';
+        const videos = q ? await ytSearch(q, 6) : [];
+        return new Response(JSON.stringify({ q: q, count: videos.length, videos: videos }), { headers: { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'public, max-age=300' } });
+      }
       if (url.pathname === '/game') {
         return new Response(GAME_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=3600' } });
       }
@@ -846,6 +913,38 @@ async function handleUpdate(upd, env) {
   }
   if (CMD.video.test(q)) {
     await send(env, chatId, 'توليد الفيديو محتاج خدمة مدفوعة، ومحمد مش بيدفع. اللي أقدر أعمله دلوقتي: صورة عالية الجودة + وصف مشاهد للفيديو. تحب أعمل الصورة؟', msg.message_id);
+    return;
+  }
+
+  const APP_URL = 'https://chatx-mofarag.pages.dev';
+  const link = (q.match(/https?:\/\/[^\s<>"']+/) || [])[0] || '';
+  if (link) {
+    const ytm = link.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/)([\w-]{11})/);
+    if (ytm) {
+      await send(env, chatId, '▶️ <b>الفيديو</b>\n' + esc(link) + '\n\nعايز تشغّله جوه المحادثة؟ افتحه في Chat X:\n' + APP_URL + '?play=' + encodeURIComponent(link), msg.message_id);
+      return;
+    }
+    if (/\.(mp4|webm|m4v)(\?|$)/i.test(link)) {
+      await tg(env, 'sendVideo', { chat_id: chatId, video: link, caption: '— Chat X (محمد فرج)', reply_to_message_id: msg.message_id });
+      return;
+    }
+    const pg = await readUrl(link);
+    if (pg && pg.text) {
+      const sys = 'You are Chat X, developed by Mohamed Farag (محمد فرج). The user pasted a link. Say in Egyptian Arabic, briefly and smartly, what this page is, the 3-5 most useful points in it, and what the user can do with it. Do not ask what they want unless the page is empty. Never invent anything not in the page text.';
+      const ans = await ask(env, sys, 'URL: ' + link + '\nTITLE: ' + (pg.title || '') + '\n\nPAGE TEXT:\n' + String(pg.text).slice(0, 6500));
+      const body = (ans && ans.length > 5) ? ans : ('الصفحة دي: ' + (pg.title || pg.site) + '\n' + String(pg.text).slice(0, 600));
+      await send(env, chatId, esc(body), msg.message_id);
+      await histAdd(env, chatId, q, body);
+      return;
+    }
+  }
+  const vtopic = videoTopic(q);
+  if (vtopic) {
+    const vids = await ytSearch(vtopic, 4);
+    if (!vids.length) { await send(env, chatId, 'مش لاقيت فيديو واضح عن كده. اكتب الموضوع بكلمتين تاني وأنا أدور.', msg.message_id); return; }
+    const v = vids[0];
+    const url = 'https://www.youtube.com/watch?v=' + v.id;
+    await send(env, chatId, '▶️ <b>' + esc(v.title.slice(0, 90)) + '</b>\n' + esc(v.channel || '') + (v.dur ? ' · ' + esc(v.dur) : '') + '\n' + url + '\n\nتشغيل جوه المحادثة: ' + APP_URL + '?play=' + encodeURIComponent(url), msg.message_id);
     return;
   }
 
