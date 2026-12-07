@@ -218,10 +218,95 @@ async function gutendex(q) {
   }));
 }
 
+
+/* ---------- weather + currency (real numbers, no model) ---------- */
+const CURM = { 'دولار':'USD','دولار أمريكي':'USD','يورو':'EUR','ريال سعودي':'SAR','ريال':'SAR','درهم إماراتي':'AED','درهم':'AED','جنيه مصري':'EGP','جنيه':'EGP','جنية':'EGP','دينار كويتي':'KWD','دينار':'KWD','استرليني':'GBP','إسترليني':'GBP','ريال قطري':'QAR','usd':'USD','eur':'EUR','sar':'SAR','aed':'AED','egp':'EGP','gbp':'GBP','kwd':'KWD','qar':'QAR' };
+function fxAsk(q) {
+  if (!/(بكام|سعر الصرف|أسعار|اسعار|صرف|حوّل|حول|تحويل|exchange rate)/i.test(q)) return null;
+  const cur = (q.match(/(دولار أمريكي|دولار|يورو|ريال سعودي|ريال قطري|ريال|درهم إماراتي|درهم|جنيه مصري|جنيه|جنية|دينار كويتي|دينار|استرليني|إسترليني|usd|eur|sar|aed|egp|gbp|kwd|qar)/i) || [])[0];
+  if (!cur) return null;
+  const from = CURM[cur] || CURM[cur.toLowerCase()];
+  if (!from) return null;
+  const to = from === 'EGP' ? 'USD' : 'EGP';
+  const amt = (q.match(/(\d+(?:[.,]\d+)?)/) || [])[1];
+  return { from: from, to: to, amount: amt ? parseFloat(String(amt).replace(',', '.')) : 1 };
+}
+async function fxAnswer(x) {
+  const d = await j('https://open.er-api.com/v6/latest/' + x.from, 8000);
+  if (!d || !d.rates || !d.rates[x.to]) return null;
+  const r = d.rates[x.to];
+  const f = n => Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  return 'سعر الصرف دلوقتي: 1 ' + x.from + ' = ' + f(r) + ' ' + x.to + '\n' + (x.amount !== 1 ? f(x.amount) + ' ' + x.from + ' = ' + f(x.amount * r) + ' ' + x.to + '\n' : '') + 'المصدر: open.er-api.com — آخر تحديث ' + (d.time_last_update_utc || '');
+}
+const WMO = { 0:'صافي',1:'صافي تقريبًا',2:'غيوم خفيفة',3:'غيوم',45:'شبورة',48:'شبورة متجمدة',51:'رشاش خفيف',53:'رشاش',55:'رشاش كثيف',61:'مطر خفيف',63:'مطر',65:'مطر غزير',66:'مطر متجمد',67:'مطر متجمد غزير',71:'تلج خفيف',73:'تلج',75:'تلج كثيف',77:'حبيبات تلج',80:'زخات مطر خفيفة',81:'زخات مطر',82:'زخات غزيرة',85:'زخات تلج',86:'زخات تلج غزيرة',95:'عاصفة رعدية',96:'عاصفة رعدية مع تلج',99:'عاصفة رعدية شديدة' };
+function wxAsk(q) {
+  if (!/(الجو|الطقس|درجة الحرارة|درجات الحرارة|حرارة|مطر|مطرة|weather|temperature|forecast)/i.test(q)) return '';
+  const c = q.replace(/(الجو|الطقس|درجة الحرارة|درجات الحرارة|حرارة|مطر|مطرة|شمس|النهاردة|النهارده|اليوم|بكرة|بكره|غدا|غدًا|دلوقتي|كام|ايه|إيه|هو|في|ب|عن|من|weather|temperature|forecast|today|tomorrow|\?|؟)/gi, ' ').replace(/\s+/g, ' ').trim();
+  return c || 'القاهرة';
+}
+async function wxAnswer(city) {
+  const g = await j('https://geocoding-api.open-meteo.com/v1/search?count=1&language=ar&name=' + encodeURIComponent(city.slice(0, 60)), 8000);
+  const r = g && g.results && g.results[0];
+  if (!r) return null;
+  const w = await j('https://api.open-meteo.com/v1/forecast?latitude=' + r.latitude + '&longitude=' + r.longitude + '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto&forecast_days=3', 9000);
+  if (!w || !w.current) return null;
+  const c = w.current, d = w.daily;
+  let t = '🌡️ الجو في ' + r.name + (r.country ? ' (' + r.country + ')' : '') + ':\n';
+  t += 'دلوقتي: ' + Math.round(c.temperature_2m) + '° (بيحس كأنه ' + Math.round(c.apparent_temperature) + '°) — ' + (WMO[c.weather_code] || '—') + '\n';
+  t += 'رطوبة ' + Math.round(c.relative_humidity_2m) + '% · ريح ' + Math.round(c.wind_speed_10m) + ' كم/س\n';
+  if (d && d.time) for (let i = 0; i < Math.min(3, d.time.length); i++) t += (i === 0 ? 'النهاردة' : i === 1 ? 'بكرة' : 'بعد بكرة') + ': ' + Math.round(d.temperature_2m_min[i]) + '° → ' + Math.round(d.temperature_2m_max[i]) + '° — ' + (WMO[d.weather_code[i]] || '—') + '\n';
+  return t.trim() + '\n\nالمصدر: Open-Meteo (تحديث كل ساعة)';
+}
+
+/* ---------- extra open sources (keyless) ---------- */
+async function europepmc(q) { try { const d = await j('https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=' + encodeURIComponent(q.slice(0,200)) + '&format=json&pageSize=3&resultType=core', 7000); return (((d&&d.resultList&&d.resultList.result)||[])).filter(r=>r.title).map(r=>({title:r.title,text:(r.title+'. '+(r.abstractText||'')).slice(0,1200),url:'https://europepmc.org/article/'+(r.source||'MED')+'/'+r.id,site:'Europe PMC',q:3})); } catch(e) { return []; } }
+async function trials(q) { try { const d = await j('https://clinicaltrials.gov/api/v2/studies?query.term=' + encodeURIComponent(q.slice(0,200)) + '&pageSize=3&fields=NCTId,BriefTitle,OverallStatus,StartDate', 7000); return (((d&&d.studies)||[])).map(x=>{const p2=(x.protocolSection||{}),id=(p2.identificationModule||{}),st=(p2.statusModule||{});return {title:id.briefTitle||'',text:((id.briefTitle||'')+' — '+(st.overallStatus||'')+' — بدأت '+((st.startDateStruct||{}).date||'')).slice(0,600),url:'https://clinicaltrials.gov/study/'+(id.nctId||''),site:'ClinicalTrials',q:3};}).filter(x=>x.title); } catch(e) { return []; } }
+async function ghrepo(q) { try { const d = await j('https://api.github.com/search/repositories?q=' + encodeURIComponent(q.slice(0,160)) + '&per_page=3&sort=stars', 7000); return (((d&&d.items)||[])).map(r=>({title:r.full_name,text:(r.full_name+' — '+(r.description||'')+' — ⭐'+r.stargazers_count).slice(0,600),url:r.html_url,site:'GitHub',q:3})); } catch(e) { return []; } }
+async function seqa(q) { try { const d = await j('https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=' + encodeURIComponent(q.slice(0,200)) + '&pagesize=3&site=stackoverflow&filter=withbody', 7000); return (((d&&d.items)||[])).map(x=>({title:x.title,text:(x.title+' — '+String(x.body||'').replace(/<[^>]+>/g,' ')).slice(0,1000),url:x.link,site:'Stack Overflow',q:3})); } catch(e) { return []; } }
+async function pubchem(q) { try { const d = await j('https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/' + encodeURIComponent(q.slice(0,80)) + '/property/MolecularFormula,MolecularWeight,IUPACName/JSON', 7000); const pr = d&&d.PropertyTable&&d.PropertyTable.Properties&&d.PropertyTable.Properties[0]; if (!pr) return []; return [{title:pr.IUPACName||q,text:('مركب: '+(pr.IUPACName||q)+' — الصيغة '+pr.MolecularFormula+' — الوزن '+pr.MolecularWeight).slice(0,500),url:'https://pubchem.ncbi.nlm.nih.gov/compound/'+encodeURIComponent(q.slice(0,80)),site:'PubChem',q:3}]; } catch(e) { return []; } }
+async function coingecko(q) { try { const map={btc:'bitcoin',eth:'ethereum',sol:'solana',doge:'dogecoin',xrp:'ripple',bnb:'binancecoin'}; const ids=[...new Set((q.match(/bitcoin|btc|ethereum|eth|solana|sol|dogecoin|doge|ripple|xrp|binance|bnb/gi)||[]).map(x=>map[x.toLowerCase()]||x.toLowerCase()))].slice(0,3); if(!ids.length) return []; const d = await j('https://api.coingecko.com/api/v3/simple/price?ids='+ids.join(',')+'&vs_currencies=usd,egp',7000); if(!d) return []; return ids.filter(k=>d[k]).map(k=>({title:k,text:(k+': '+d[k].usd+' دولار'+(d[k].egp?' — '+d[k].egp+' جنيه':'')).slice(0,300),url:'https://www.coingecko.com/en/coins/'+k,site:'CoinGecko',q:4})); } catch(e) { return []; } }
+
+function cryptoAsk(q) {
+  if (!/(سعر|بكام|كام|price|worth)/i.test(q)) return '';
+  const m = q.match(/bitcoin|btc|ethereum|eth|solana|sol|dogecoin|doge|ripple|xrp|binance|bnb|بيتكوين|ايثيريوم|إيثيريوم|سولانا|دوجكوين|ريبل/i);
+  return m ? m[0] : '';
+}
+async function cryptoAnswer(tok) {
+  const map = { btc:'bitcoin', eth:'ethereum', sol:'solana', doge:'dogecoin', xrp:'ripple', bnb:'binancecoin', 'بيتكوين':'bitcoin', 'ايثيريوم':'ethereum', 'إيثيريوم':'ethereum', 'سولانا':'solana', 'دوجكوين':'dogecoin', 'ريبل':'ripple' };
+  const id = map[String(tok).toLowerCase()] || map[tok] || String(tok).toLowerCase();
+  const f = n => Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  const d = await j('https://api.coingecko.com/api/v3/simple/price?ids=' + encodeURIComponent(id) + '&vs_currencies=usd,egp', 9000, { headers: { 'user-agent': 'ChatXBot/1.0 (+https://github.com/mohamed99900-spec/chatx-bot)', accept: 'application/json' } });
+  if (d && d[id] && d[id].usd) {
+    const c = d[id];
+    return '💰 ' + id + ':\n' + f(c.usd) + ' دولار أمريكي' + (c.egp ? '\n' + f(c.egp) + ' جنيه مصري' : '') + '\n\nالمصدر: CoinGecko (سعر لحظي)';
+  }
+  const sym = { bitcoin: 'BTC', ethereum: 'ETH', solana: 'SOL', dogecoin: 'DOGE', ripple: 'XRP', binancecoin: 'BNB' }[id];
+  if (sym) {
+    const cb = await j('https://api.coinbase.com/v2/prices/' + sym + '-USD/spot', 8000, { headers: { accept: 'application/json' } });
+    const usd = cb && cb.data && parseFloat(cb.data.amount);
+    if (usd) {
+      const fx = await j('https://open.er-api.com/v6/latest/USD', 8000);
+      const egp = fx && fx.rates && fx.rates.EGP ? usd * fx.rates.EGP : 0;
+      return '💰 ' + id + ':\n' + f(usd) + ' دولار أمريكي' + (egp ? '\n' + f(egp) + ' جنيه مصري' : '') + '\n\nالمصدر: Coinbase (سعر لحظي)' + (egp ? ' + open.er-api.com لسعر الدولار' : '');
+    }
+  }
+  return null;
+}
+
 async function retrieve(q) {
   const ar = isAr(q); const kw = keywords(q) || q;
   const lang = ar ? 'ar' : 'en';
+  const health = /(مرض|علاج|دواء|صحة|صحه|طب|سرطان|سكر|ضغط|فيتامين|أعراض|اعراض|symptom|disease|treatment|drug|medical|health|clinical)/i.test(q);
+  const tech = /(كود|برمجة|برمجه|جافا|بايثون|جافاسكريبت|خطأ|ايرور|error|code|python|javascript|typescript|react|api|sql|linux|github|npm)/i.test(q);
+  const chem = /(كيمياء|مركب|جزيء|جزيئي|حمض|chemical|compound|molecule|aspirin)/i.test(q);
+  const crypto = /(بيتكوين|عملة رقمية|عملات رقمية|bitcoin|ethereum|crypto|btc|eth)/i.test(q);
+  const extra = [];
+  if (health) extra.push(europepmc(kw), trials(kw));
+  if (tech) extra.push(ghrepo(kw), seqa(kw));
+  if (chem) extra.push(pubchem(kw));
+  if (crypto) extra.push(coingecko(q));
   const jobs = [
+    ...extra,
     wiki(lang, kw, 5),
     wikimedia(lang, kw, 4),
     openalex(ar ? (kw || q) : kw),
@@ -745,6 +830,20 @@ export default {
         out.ms = Date.now() - t0;
         return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
       }
+      if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('cg')) {
+        const out = {};
+        const urls = {
+          gecko: 'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd,egp',
+          binance: 'https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT',
+          coinbase: 'https://api.coinbase.com/v2/prices/BTC-USD/spot',
+          coincap: 'https://api.coincap.io/v2/assets/bitcoin'
+        };
+        for (const key in urls) {
+          try { const r = await fetch(urls[key], { headers: { accept: 'application/json' } }); const t = await r.text(); out[key] = { status: r.status, body: t.slice(0, 120) }; }
+          catch (e) { out[key] = { err: String(e && e.message || e).slice(0, 100) }; }
+        }
+        return new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      }
       if (k && env.WEBHOOK_SECRET && k === env.WEBHOOK_SECRET && url.searchParams.get('ptest')) {
         const pr = url.searchParams.get('ptest') || 'a small brown kitten on a pile of books';
         const out = {};
@@ -1007,6 +1106,24 @@ async function handleUpdate(upd, env) {
     const v = vids[0];
     const url = 'https://www.youtube.com/watch?v=' + v.id;
     await send(env, chatId, '▶️ <b>' + esc(v.title.slice(0, 90)) + '</b>\n' + esc(v.channel || '') + (v.dur ? ' · ' + esc(v.dur) : '') + '\n' + url + '\n\nتشغيل جوه المحادثة: ' + APP_URL + '?play=' + encodeURIComponent(url), msg.message_id);
+    return;
+  }
+
+  const fxx = fxAsk(q);
+  if (fxx) {
+    const fxr = await fxAnswer(fxx);
+    if (fxr) { await send(env, chatId, esc(fxr), msg.message_id); await histAdd(env, chatId, q, fxr); return; }
+  }
+  const cpk = cryptoAsk(q);
+  if (cpk) {
+    const cpr = await cryptoAnswer(cpk);
+    if (cpr) { await send(env, chatId, esc(cpr), msg.message_id); await histAdd(env, chatId, q, cpr); return; }
+  }
+  const wxc = wxAsk(q);
+  if (wxc !== '') {
+    const wxr = wxc ? await wxAnswer(wxc) : null;
+    await send(env, chatId, esc(wxr || 'مش لاقي المدينة دي. اكتب اسم المدينة بشكل أوضح.'), msg.message_id);
+    if (wxr) await histAdd(env, chatId, q, wxr);
     return;
   }
 
